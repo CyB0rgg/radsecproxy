@@ -904,6 +904,30 @@ void strip_operator_attrs(struct radmsg *msg) {
     }
 }
 
+/* the originator's Proxy-State is for the proxies on the way back and a nas is to
+   ignore it (rfc 8559 4.3.2); one that refuses it instead (hostapd's DAS answers
+   Error-Cause 401 for attribute 33) gets the request without it. a proxy that leaves
+   it out of the request puts it back on the response (rfc 5176 3.1): the plan keeps
+   the request as received for that, see answer_pending_request() and
+   handle_expired_reverse_coa() */
+static void strip_proxy_state(struct radmsg *msg) {
+    struct list_node *n, *p = NULL;
+    struct tlv *attr;
+
+    n = list_first(msg->attrs);
+    while (n) {
+        attr = (struct tlv *)n->data;
+        if (attr->t == RAD_Attr_Proxy_State) {
+            list_removedata(msg->attrs, attr);
+            freetlv(attr);
+            n = p ? list_next(p) : list_first(msg->attrs);
+        } else {
+            p = n;
+            n = list_next(n);
+        }
+    }
+}
+
 /* a nas on a NASidentifier /regexp/ block is named by what it last sent, the
    NAS-Identifier it uses or the address it reports (learn_nas_identity()); the regexp
    itself names nothing. returns 1 with attr set when something was learned */
@@ -1138,6 +1162,7 @@ static int send_coa_to_client(struct server *from_server, struct request *origin
     }
     if (final_hop) {
         strip_operator_attrs(copy);
+        strip_proxy_state(copy);
         if (!add_nas_identification(to_client, copy)) {
             radmsg_free(copy);
             return RAD_Err_Other_Proxy_Processing_Error;
@@ -1252,6 +1277,27 @@ static int send_to_route(struct server *server, struct request *origin, struct r
     return result;
 }
 
+/* a single candidate gets a plan as well: the plan carries the request as received,
+   which the answer needs for the originator's Proxy-State (rfc 5176 3.1) whichever way
+   the request was routed. takes over the caller's reference to route, as send_to_route()
+   does; the plan belongs to the request once it went out and is freed here otherwise */
+static int send_one_route(struct server *server, struct request *origin, struct reverse_coa_route *route,
+                          struct radmsg *msg, struct reverse_coa_sent *sent) {
+    struct reverse_coa_plan *plan = reverse_coa_plan_new(msg, &route, 1, 0);
+    int result;
+
+    if (!plan) {
+        reverse_coa_route_deref(route);
+        debug(DBG_ERR, "send_one_route: malloc failed");
+        return RAD_Err_Other_Proxy_Processing_Error;
+    }
+    plan->next = 1;
+    result = send_to_route(server, origin, route, msg, sent, plan);
+    if (result)
+        reverse_coa_plan_free(plan);
+    return result;
+}
+
 /* the nas address named in the request: NAS-IP-Address or NAS-IPv6-Address, port 0 */
 int reverse_coa_nas_addr(struct radmsg *msg, struct sockaddr_storage *out) {
     struct tlv *attr;
@@ -1361,7 +1407,7 @@ static int send_to_udp_block(struct server *server, struct request *origin, stru
         debug(DBG_ERR, "send_to_udp_block: addclient failed for %s", conf->name);
         return RAD_Err_Other_Proxy_Processing_Error;
     }
-    return send_to_route(server, origin, route, msg, sent, NULL);
+    return send_one_route(server, origin, route, msg, sent);
 }
 
 /* the client block covering the address in NAS-IP-Address or NAS-IPv6-Address, or the
@@ -1474,7 +1520,7 @@ static int try_send_to_token_client(struct server *server, struct request *origi
                   named ? "the nas named in the request is one of them" : "taking the one that sent a request most recently");
         else
             debug(DBG_DBG, "try_send_to_token_client: operator-nas-identifier names a client connection");
-        return send_to_route(server, origin, route, msg, sent, NULL);
+        return send_one_route(server, origin, route, msg, sent);
     }
 #ifdef RADPROT_UDP
     /* a udp nas has no connection: its block name and the address the request names it
@@ -1537,7 +1583,7 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
 
     if (nas) {
         debug(DBG_DBG, "try_send_to_realm_clients: realm %s, the nas named in the request is registered", realm);
-        result = send_to_route(server, origin, nas, msg, sent, NULL);
+        result = send_one_route(server, origin, nas, msg, sent);
         if (!result) {
             for (i = 0; i < nproxies; i++)
                 reverse_coa_route_deref(proxies[i]);
@@ -1583,7 +1629,7 @@ static int try_send_to_nas_client(struct server *server, struct request *origin,
     if (!route)
         return RAD_Err_Request_Not_Routable;
     debug(DBG_DBG, "try_send_to_nas_client: the nas named in the request is a client");
-    return send_to_route(server, origin, route, msg, sent, NULL);
+    return send_one_route(server, origin, route, msg, sent);
 }
 
 /* the other proxies of this site (ReverseCoASibling), in the order they connected: a
@@ -1839,9 +1885,17 @@ static int answer_pending_request(struct client *from, struct radmsg *msg, struc
             return 1;
         }
     }
-    reverse_coa_plan_free(plan);
-
     reply = radmsg_dup(msg);
+    /* a nas at the final hop answered a request that went down without the originator's
+       Proxy-State (send_coa_to_client); the answer carries the originator's back, rfc
+       5176 3.1. every request sent has a plan with the request as received */
+    if (reply && plan && plan->msg && !radmsg_gettype(reply, RAD_Attr_Proxy_State) &&
+        radmsg_copy_attrs(reply, plan->msg, RAD_Attr_Proxy_State) < 0) {
+        debug(DBG_ERR, "forward_coa_response: unable to copy the Proxy-State attributes back");
+        radmsg_free(reply);
+        reply = NULL;
+    }
+    reverse_coa_plan_free(plan);
     if (reply) {
         reply->id = origid;
         memcpy(reply->auth, origauth, 16);
@@ -1912,7 +1966,7 @@ static void handle_expired_reverse_coa(struct list *expired) {
     struct reverse_coa_plan *plan;
     struct reverse_coa_sent sent;
     struct server *to_server;
-    struct radmsg *msg, *reply;
+    struct radmsg *msg, *orig, *reply;
     uint8_t origid, origauth[16], *buf = NULL;
     int radlen, retried;
 
@@ -1946,22 +2000,24 @@ static void handle_expired_reverse_coa(struct list *expired) {
             }
         }
         if (!retried) {
-            reverse_coa_plan_free(plan);
-            if (msg) {
-                msg->id = origid;
-                memcpy(msg->auth, origauth, 16);
+            /* the nak carries the originator's Proxy-State (rfc 5176 3.1): from the request
+               as received, which the plan keeps, since what went to a nas had it removed */
+            orig = plan && plan->msg ? plan->msg : msg;
+            if (orig) {
+                orig->id = origid;
+                memcpy(orig->auth, origauth, 16);
             }
-            if (to_server && msg) {
+            if (to_server && orig) {
                 debug(DBG_INFO, "handle_expired_reverse_coa: request id %d from server %s not answered, Error-Cause 502", origid, to_server->conf->name);
-                if (send_reverse_coa_nak(to_server, msg, RAD_Err_Request_Not_Routable, &buf, &radlen) && buf) {
+                if (send_reverse_coa_nak(to_server, orig, RAD_Err_Request_Not_Routable, &buf, &radlen) && buf) {
                     cache_coa_dedup_reply(to_server, origid, origauth, buf, radlen);
                     free(buf);
                     buf = NULL;
                 }
-            } else if (origin && msg) {
-                reply = radmsg_init(coa_nak_code(msg->code), origid, origauth);
+            } else if (origin && orig) {
+                reply = radmsg_init(coa_nak_code(orig->code), origid, origauth);
                 if (reply && (!radmsg_add(reply, make_error_cause_tlv(RAD_Err_Request_Not_Routable), 0) ||
-                              radmsg_copy_attrs(reply, msg, RAD_Attr_Proxy_State) < 0 || !ensuremsgauthfront(reply))) {
+                              radmsg_copy_attrs(reply, orig, RAD_Attr_Proxy_State) < 0 || !ensuremsgauthfront(reply))) {
                     radmsg_free(reply);
                     reply = NULL;
                 }
@@ -1981,6 +2037,7 @@ static void handle_expired_reverse_coa(struct list *expired) {
                 }
             } else if (origin)
                 freerq(origin);
+            reverse_coa_plan_free(plan);
         }
         radmsg_free(msg);
     }

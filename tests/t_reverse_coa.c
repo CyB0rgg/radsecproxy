@@ -1230,6 +1230,100 @@ int main(int argc, char *argv[]) {
         radmsg_free(resp);
     }
 
+    /* the originator's Proxy-State: removed from what a nas gets, back on every answer
+       (rfc 5176 3.1), whichever way the request reached the nas; left alone on the way
+       to a proxy. the udp block path (send_to_udp_block) shares send_one_route() and is
+       not reachable here, it needs the global client block list */
+    {
+        static char *edgerealm[] = {"Example.COM", NULL};
+        struct client *edge = newclienttype(RAD_TLS, "edge", NULL, edgerealm, "192.0.2.61");
+        struct radmsg *msg, *sent, *resp, *back;
+        struct request *rq;
+        struct tlv *ps;
+        uint8_t auth[16];
+        char saved[REVERSE_COA_TOKEN_LEN + 1];
+        int i;
+
+        /* three ways to the nas: named in its realm, by the token, without operator-name;
+           the answer an ack twice and a nak the third time */
+        for (i = 0; i < 3; i++) {
+            strcpy(saved, nas->token);
+            if (i == 1) {
+                strcpy(nas->token, "0123456789abcdef");
+                msg = request(RAD_Disconnect_Request, 70 + i, "1example.com", NULL);
+                radmsg_add(msg, makeexttlv(RAD_ExtAttr_Operator_NAS_Identifier, REVERSE_COA_TOKEN_LEN, (void *)"0123456789abcdef"), 0);
+            } else
+                msg = request(RAD_Disconnect_Request, 70 + i, i == 2 ? NULL : "1example.com", "nas-1");
+            radmsg_add(msg, maketlv(RAD_Attr_Proxy_State, 4, (void *)"\xde\xad\xbe\xef"), 0);
+            memcpy(auth, msg->auth, 16);
+            test_eq(0, dispatch(server, msg), i == 0 ? "proxy-state: named nas" : i == 1 ? "proxy-state: by token" : "proxy-state: without operator-name");
+            rq = queued(nas);
+            sent = sentmsg(rq);
+            test_ok(sent && !radmsg_gettype(sent, RAD_Attr_Proxy_State), "the nas gets the request without proxy-state");
+            test_ok(rq && rq->plan, "the request as received stays with the plan");
+            radmsg_free(sent);
+            resp = radmsg_init(i == 2 ? RAD_Disconnect_NAK : RAD_Disconnect_ACK, rq ? rq->newid : 0, NULL);
+            if (i == 2)
+                radmsg_add(resp, make_error_cause_tlv(503), 0); /* Session Context Not Found, rfc 5176 3.5 */
+            sentcount = 0;
+            test_ok(forward_coa_response(nas, resp) && sentcount == 1, "answer relayed");
+            back = buf2radmsg(sentbuf, sentlen, secret, secretlen, auth);
+            ps = back ? radmsg_gettype(back, RAD_Attr_Proxy_State) : NULL;
+            test_ok(back && back->id == 70 + i && ps && ps->l == 4 && !memcmp(ps->v, "\xde\xad\xbe\xef", 4),
+                    i == 2 ? "the nak carries the originator's proxy-state" : "the ack carries the originator's proxy-state");
+            radmsg_free(back);
+            radmsg_free(resp);
+            freerq(rq);
+            strcpy(nas->token, saved);
+        }
+
+        /* the proxy's own 502 after no answer carries it too */
+        msg = request(RAD_Disconnect_Request, 73, "1example.com", "nas-1");
+        radmsg_add(msg, maketlv(RAD_Attr_Proxy_State, 4, (void *)"\xde\xad\xbe\xef"), 0);
+        memcpy(auth, msg->auth, 16);
+        test_eq(0, dispatch(server, msg), "proxy-state: sent, to go unanswered");
+        rq = queued(nas);
+        nas->reverse_coa_rqs[rq ? rq->newid : 0].expiry.tv_sec = time(NULL) - 1;
+        sentcount = 0;
+        reverse_coa_expire_client(nas);
+        test_ok(sentcount == 1, "502 to the server at expiry");
+        back = buf2radmsg(sentbuf, sentlen, secret, secretlen, auth);
+        ps = back ? radmsg_gettype(back, RAD_Attr_Proxy_State) : NULL;
+        test_ok(back && back->code == RAD_Disconnect_NAK && back->id == 73 && ps && ps->l == 4 && !memcmp(ps->v, "\xde\xad\xbe\xef", 4),
+                "the 502 carries the originator's proxy-state");
+        radmsg_free(back);
+        freerq(rq);
+
+        /* a proxy of the realm gets it as it came and its answer is relayed with the one copy */
+        msg = request(RAD_Disconnect_Request, 74, "1example.com", "nas-9");
+        radmsg_add(msg, maketlv(RAD_Attr_Proxy_State, 4, (void *)"\xde\xad\xbe\xef"), 0);
+        memcpy(auth, msg->auth, 16);
+        test_eq(0, dispatch(server, msg), "proxy-state: to a proxy of the realm");
+        rq = queued(edge);
+        sent = sentmsg(rq);
+        ps = sent ? radmsg_gettype(sent, RAD_Attr_Proxy_State) : NULL;
+        test_ok(ps && ps->l == 4 && !memcmp(ps->v, "\xde\xad\xbe\xef", 4), "the proxy gets the request with proxy-state");
+        radmsg_free(sent);
+        resp = radmsg_init(RAD_Disconnect_ACK, rq ? rq->newid : 0, NULL);
+        radmsg_add(resp, maketlv(RAD_Attr_Proxy_State, 4, (void *)"\xde\xad\xbe\xef"), 0);
+        sentcount = 0;
+        test_ok(forward_coa_response(edge, resp) && sentcount == 1, "the proxy's ack relayed");
+        back = buf2radmsg(sentbuf, sentlen, secret, secretlen, auth);
+        {
+            struct list_node *n;
+            int copies = 0;
+
+            for (n = back ? list_first(back->attrs) : NULL; n; n = list_next(n))
+                if (((struct tlv *)n->data)->t == RAD_Attr_Proxy_State)
+                    copies++;
+            test_eq(1, copies, "one proxy-state on the relayed answer");
+        }
+        radmsg_free(back);
+        radmsg_free(resp);
+        freerq(rq);
+        freeclient(edge);
+    }
+
     freeclient(proxy);
     freeclient(nas);
     freeserver(server);

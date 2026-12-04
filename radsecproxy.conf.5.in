@@ -1155,7 +1155,10 @@ exhausted is answered 502.
 At the NAS (a udp client, or one with \fBNASidentifier\fR or \fBaddOperatorNASIdentifier\fR)
 Operator-Name and
 Operator-NAS-Identifier are removed and NAS identification added if missing (RFC 8559
-section 4.2). The response answers the originating server or client; after
+section 4.2). Proxy-State is removed as well and put back on the answer, ACK or NAK,
+the proxy's own 502 included (RFC 5176 section 3.1): a NAS is to ignore the attribute
+(RFC 8559 section 4.3.2), this is for one that refuses it instead. The response answers
+the originating server or client; after
 \fBReverseCoATimeout\fR without one the request goes to the next candidate, if any,
 else is answered 502 (see \fBReverseCoATimeout\fR). Event-Timestamp, when
 present, must be within \fBDuplicateInterval\fR of the proxy clock for a request from a
