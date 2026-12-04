@@ -59,7 +59,15 @@ and routes a CoA back down by the same values. See:
   than one sibling, a 403 from one moves the request to the next; at a hub, a 502 from
   one proxy of a realm moves it to the next (`ReverseCoARetryOnNak`, on by default), and
   a 403 too with `ReverseCoARetryOn403` (off by default), for a realm whose sites have no
-  link between their proxies.
+  link between their proxies. The hub also remembers which connection carried which
+  Operator-NAS-Identifier, NAS-Identifier and address, under the realm, and sends a
+  CoA to the connection that carried the identifier the request names first, the most
+  recent of them first (`ReverseCoAIdentifierRouting`, on by default; `log` for a week at
+  `LogLevel 4` before switching a running hub, the notice lines ending in DIFFERS are the
+  requests it would route elsewhere; `off` for the old order; each change is a restart);
+  the walk through the other connections stays as the net. A connection that died
+  unnoticed is preferred for what it carried until `idleTimeout` closes it, so every such
+  block gets `tcpKeepalive`.
   Run on the bench with a RouterOS HotSpot behind two edges:
   `docs/testing/two-edge-site.md`.
 - `single-proxy.conf`: no ANP-side proxy; the NAS connects straight to the proxy in front

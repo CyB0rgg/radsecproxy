@@ -383,6 +383,17 @@ so it asks the next on a 403 and relays the last one. Off by default because 403
 also the NAS's own answer (RFC 5176 section 3.5, NAS Identification Mismatch), which a
 proxy cannot tell from a site's; with the option on, a request a NAS refused is offered
 to every proxy of the realm before the refusal is relayed. Needs \fBReverseCoARetryOnNak\fR.
+Once the first connection was chosen because it carried an identifier of the request
+(\fBReverseCoAIdentifierRouting\fR), a 403 from it is as much the sign of a stale
+association as the NAS's own answer; the default is unchanged.
+.RE
+
+.BR "ReverseCoAIdentifierRouting (" on | off | log )
+.RS
+The default for every \fBclient\fR block that does not set the option of the same name
+(default \fBon\fR). Set it here to \fBlog\fR, with \fBLogLevel\fR 4, to see for a while
+which connection the learned identifiers would choose, before turning it on; see the
+client option. A change takes effect at the next start.
 .RE
 
 .BI "Include " file
@@ -680,6 +691,55 @@ literal (case insensitive) or a regexp in slashes, see \fBCOA/DISCONNECT ROUTING
 Can be specified multiple times.
 .RE
 
+.BR "ReverseCoAIdentifierRouting (" on | off | log )
+.RS
+Remember the identifiers a connection of this block has carried, and route by them:
+the Operator-NAS-Identifier of its Access-Request and Accounting-Request, and the
+NAS-Identifier, NAS-IP-Address and NAS-IPv6-Address of those and of its Status-Server
+(RFC 5997 section 3, with a valid Message-Authenticator), each under the Operator-Name
+realm of the request (a Status-Server carries none: its values go under the block's
+literal \fBReverseCoAOperatorRealm\fR values, one entry per value, and a block registered
+by regexp only learns nothing from it). A CoA-Request or Disconnect-Request for the
+realm then goes first to a connection that has carried an identifier the request
+carries, Operator-NAS-Identifier before NAS-Identifier before an address, the connection
+that carried it most recently first, then to the other proxies of the realm in the order
+they registered; the plan of 8 candidates holds the matched connections first. A
+NAS-Identifier equal to the Operator-Name realm, to the Operator-Name value without its
+namespace octet, or to a literal \fBReverseCoAOperatorRealm\fR of the block is not an
+identifier: RFC 8559 section 3.4 has a visited proxy that removes the NAS identification
+insert its realm name instead, and a value every connection of the realm carries, in a
+spelling this proxy cannot recognise, only makes the most recently active connection the
+first candidate, with the others behind it. The first
+Operator-NAS-Identifier of a request counts, up to 64 octets (RFC 8559 section 3.4);
+an address that names nothing outside its host or link (unspecified, loopback,
+link-local, multicast) is not kept, a v4-mapped NAS-IPv6-Address is kept as the v4
+address. Values are as forwarded, after \fBrewriteIn\fR and the server's
+\fBrewriteOut\fR; a Status-Server's as received. Entries are discarded when the
+connection closes, and with the process: a change of this option takes effect at the
+next start, after which each connection teaches its identifiers again with its first
+requests. A connection keeps at most 4096, the oldest address entries dropped first, then
+the oldest NAS-Identifier entries, an Operator-NAS-Identifier entry last, with a warning
+the first time on each connection. Two connections that carried the same identifier:
+the request goes to the one that carried it last, and a 503 from it ends the walk; give
+each NAS a NAS-Identifier of its own (RFC 2865 section 5.32). A connection that died
+unnoticed is preferred for every identifier it carried until \fBidleTimeout\fR closes it:
+set \fBtcpKeepalive\fR on every block with this option. A radsecproxy edge's own
+Status-Server carries no NAS identification, so an edge is learned from its first
+forwarded request. Every request sent is logged at log level 4 with the connection it went
+to, as address and port, and why.
+.IP
+\fBlog\fR learns and scores but routes as before, and says which connection it would
+have chosen: at log level 4 on the line of every request sent, with the age of the
+match; at log level 3 only the requests where the choice would differ, a notice ending
+in DIFFERS, with the connection used and the one it would have used. A week at log
+level 4 shows what turning it on would change; with blocks in different modes the line
+reports the mode of the best-scoring block. \fBoff\fR neither learns nor reorders. Both
+depart from the ordering above. Only for a client that is a proxy of a realm: without
+effect, and warned about, on a NAS (\fBNASidentifier\fR, \fBaddOperatorNASIdentifier\fR,
+udp) or a sibling. Unset, the value of the basic option of the same name applies
+(default \fBon\fR).
+.RE
+
 .BI "NASidentifier " identifier
 .RS
 This client is the NAS. A reverse CoA-Request or Disconnect-Request whose
@@ -691,8 +751,10 @@ missing (RFC 8559 section 4.2).
 Given as \fI/regexp/\fR, the block is a fleet of NASes, typically sharing one client
 certificate: each connection is the NAS whose own NAS-Identifier (admitted by the
 regexp) it has sent in its requests, or, when a NAS-Identifier is missing on either
-side, whose NAS-IP-Address or NAS-IPv6-Address it has sent. A connection that has not
-sent a request since it was established matches nothing yet. Two NASes on one
+side, whose NAS-IP-Address or NAS-IPv6-Address it has sent. A connection that has sent
+neither a request nor a Status-Server carrying its NAS identification since it was
+established matches nothing yet; a Status-Server with a valid Message-Authenticator
+(RFC 5997 section 3) fills an empty slot and never replaces what a request taught. Two NASes on one
 certificate and one address that also send the same NAS-Identifier cannot be told
 apart; give each NAS its own certificate where you can.
 .IP
@@ -709,10 +771,20 @@ An unanswered request is tried on the next candidate, if any (see
 \fBReverseCoARetryOnNak\fR), else answered with Error-Cause 502 to the server or client
 that sent it, and the answer is kept for its retransmissions; a request in flight on a
 connection that closes is treated the same at once. At a hub, set it on the
-blocks of the site's proxies to more than the value those proxies use for their sibling
-links, so that a site's 502 after an unanswered hand-over reaches a request the hub still
-holds and is what moves it to the next proxy; with both at the default, the hub's own
-timer fires in the same second.
+blocks of the site's proxies to more than the value those proxies use themselves, for
+their sibling links and for their own NASes, so that a site's 502 after an unanswered
+hand-over reaches a request the hub still holds and is what moves it to the next proxy;
+with both at the default, the hub's own timer fires in the same second and the 502 is
+thrown away. The candidates are walked one after the other: an answer may take this value
+for each silent candidate, up to 8 of them, and each step parks a slot of the
+connection's 256. A NAS that holds one connection for authentication and one for
+accounting is two candidates that both carry its identifiers, so its silence costs two.
+The originating server's retransmission budget, in time and in count, must cover the
+walk, or it gives up while this proxy walks on (a FreeRADIUS reverse CoA home server's
+default \fBmrd\fR of 20 seconds is below the default 30 here, and its \fBmrc\fR of 5
+with \fBirt\fR 3 and \fBmrt\fR 16 gives up near 60 seconds whatever \fBmrd\fR allows);
+its retransmissions within \fBDuplicateInterval\fR follow the request to the candidate
+it is with.
 .RE
 
 .BR "AddOperatorNASIdentifier (" on | off )
@@ -1127,17 +1199,25 @@ CoA routes below, without reaching idle udp clients.
 
 A request from a server with \fBAcceptReverseCoA\fR goes to the first of: the client
 named by an Operator-NAS-Identifier this proxy added (\fBAddOperatorNASIdentifier\fR);
-a client with a matching \fBReverseCoAOperatorRealm\fR, literal values before regexps and a
-named NAS before a proxy; or, without Operator-Name, a client named by
-\fBNASidentifier\fR or address. A NAS is reached by the Operator-NAS-Identifier this
-proxy added, by NAS-Identifier or by address, so the originating server sends back the
-Operator-NAS-Identifier it received with the Access-Request. When several connections
-carry the same Operator-NAS-Identifier (a fleet on one certificate behind one address,
-or a NAS with separate connections for authentication and accounting) the one the
-request names by NAS-Identifier or address gets it, else the one that sent a request
-most recently. Several proxies of one realm are tried in the order they registered,
-the next when a send fails; the proxy keeps no record of which connection a session
-was seen on (RFC 8559 section 2.1). A request for a NAS not found here, or for a realm
+a client with a matching \fBReverseCoAOperatorRealm\fR; or, without Operator-Name, a
+client named by \fBNASidentifier\fR or address. A NAS is reached by the
+Operator-NAS-Identifier this proxy added, by NAS-Identifier or by address, so the
+originating server sends back the Operator-NAS-Identifier it received with the
+Access-Request. When several connections carry the same Operator-NAS-Identifier (a
+fleet on one certificate behind one address, or a NAS with separate connections for
+authentication and accounting) the one the request names by NAS-Identifier or address
+gets it, else the one that sent a request most recently. Among the clients of a realm,
+NASes the request names and proxies of the realm alike, the connections that have
+carried an identifier the request carries go first, one that carried its
+Operator-NAS-Identifier before one that carried its NAS-Identifier before one that
+carried its address, the connection that carried it most recently first
+(\fBReverseCoAIdentifierRouting\fR, learned from the Access-Request, Accounting-Request
+and Status-Server packets of each proxy connection; a NAS is known by its block or by
+what its own requests said); the rest follow in the order they
+registered, literal realm values before regexps, so a catch-all regexp does not take
+requests meant for a client registered by name. The proxy keeps no record of which
+connection a session was seen on (RFC 8559 section 2.1); it records which connection has
+carried which identifier, a NAS, not a session. A request for a NAS not found here, or for a realm
 not served here, is then handed to a sibling proxy of the site (\fBReverseCoASibling\fR),
 the first that takes it, unless it came from a sibling itself; so a hub reaches a site
 through any of the site's proxies and the site gets the request to the proxy that holds
@@ -1160,7 +1240,8 @@ the proxy's own 502 included (RFC 5176 section 3.1): a NAS is to ignore the attr
 (RFC 8559 section 4.3.2), this is for one that refuses it instead. The response answers
 the originating server or client; after
 \fBReverseCoATimeout\fR without one the request goes to the next candidate, if any,
-else is answered 502 (see \fBReverseCoATimeout\fR). Event-Timestamp, when
+else is answered 502 (see \fBReverseCoATimeout\fR); that 502 means that no connection of
+this proxy answered within the walk, not that the realm is unknown. Event-Timestamp, when
 present, must be within \fBDuplicateInterval\fR of the proxy clock for a request from a
 client and within 300 seconds for one from a server (RFC 5176 section 6.3, which wants
 the window the same as the one for duplicate detection and suggests 300 seconds). Set

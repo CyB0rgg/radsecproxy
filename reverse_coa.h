@@ -7,6 +7,14 @@
 
 #include "radsecproxy.h"
 
+/* the kinds of identifier a proxy connection remembers; the two addresses share the
+   lowest precedence, then NAS-Identifier, then Operator-NAS-Identifier */
+#define REVERSE_COA_ID_NASIP6 0
+#define REVERSE_COA_ID_NASIP4 1
+#define REVERSE_COA_ID_NASID 2
+#define REVERSE_COA_ID_ONI 3
+#define REVERSE_COA_ONI_MAX 64 /* rfc 8559 3.4: none longer is created */
+
 void init_reverse_coa(void);
 void register_reverse_coa_client(struct client *client);
 void unregister_reverse_coa_client(struct client *client);
@@ -42,6 +50,11 @@ void reverse_coa_free_realms(struct clsrvconf *conf);
 int reverse_coa_compile_nas_identifier(struct clsrvconf *conf);
 void reverse_coa_free_nas_identifier(struct clsrvconf *conf);
 void learn_nas_identity(struct client *from, struct radmsg *msg);
+void learn_reverse_coa_identifiers(struct client *from, struct radmsg *msg);
+void learn_reverse_coa_status_server(struct client *from, struct radmsg *msg);
+void free_reverse_coa_identifiers(struct client *client);
+void reverse_coa_client_gone(struct client *client);
+void reverse_coa_check_config(struct list *clconfs, uint8_t level);
 
 /* for the tests */
 int _internal_dispatch_reverse_coa(struct server *server, struct request *origin, struct radmsg *msg);
@@ -49,6 +62,9 @@ int _internal_is_coa_duplicate(struct server *server, struct radmsg *msg);
 void _internal_record_coa_dedup(struct server *server, uint8_t id, uint8_t *auth);
 int _internal_match_nas_identifier(struct client *client, struct radmsg *msg);
 struct client *_internal_reverse_coa_route_target(struct reverse_coa_route *route);
+int _internal_reverse_coa_identifier_count(struct client *client);
+time_t _internal_reverse_coa_identifier_seen(struct client *client, const char *realm, uint8_t kind, const void *value, uint8_t len);
+int _internal_reverse_coa_identifier_set_seen(struct client *client, const char *realm, uint8_t kind, const void *value, uint8_t len, time_t seen);
 
 #endif /* _REVERSE_COA_H */
 

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 
 extern void removequeue(struct gqueue *q); /* not in a header */
@@ -130,6 +131,7 @@ static struct client *newsibling(char *name, char *addr) {
 static void freeclient(struct client *client) {
     unregister_reverse_coa_client(client);
     free_reverse_coa_rqs(client);
+    free_reverse_coa_identifiers(client);
     reverse_coa_route_deref(client->reverse_coa_route);
     removequeue(client->replyq);
     pthread_mutex_destroy(&client->lock);
@@ -178,6 +180,60 @@ static struct radmsg *request(uint8_t code, uint8_t id, char *opname, char *nasi
     if (nasid)
         radmsg_add(msg, maketlv(RAD_Attr_NAS_Identifier, strlen(nasid), nasid), 0);
     return msg;
+}
+
+/* a request with Operator-Name, NAS-Identifier, an Operator-NAS-Identifier of onilen
+   octets and a NAS-IP-Address, each when given */
+static struct radmsg *carried(uint8_t code, uint8_t id, char *opname, char *nasid, const void *oni, uint8_t onilen, const char *ip4) {
+    struct radmsg *msg = radmsg_init(code, id, NULL);
+    struct in_addr a;
+
+    if (opname)
+        radmsg_add(msg, maketlv(RAD_Attr_Operator_Name, strlen(opname), opname), 0);
+    if (nasid)
+        radmsg_add(msg, maketlv(RAD_Attr_NAS_Identifier, strlen(nasid), nasid), 0);
+    if (oni)
+        radmsg_add(msg, makeexttlv(RAD_ExtAttr_Operator_NAS_Identifier, onilen, (void *)oni), 0);
+    if (ip4 && inet_pton(AF_INET, ip4, &a) == 1)
+        radmsg_add(msg, maketlv(RAD_Attr_NAS_IP_Address, 4, &a), 0);
+    return msg;
+}
+
+/* the connection forwards an Access-Request with these */
+static void carry(struct client *c, char *opname, char *nasid, const char *oni, const char *ip4) {
+    struct radmsg *msg = carried(RAD_Access_Request, 1, opname, nasid, oni, oni ? strlen(oni) : 0, ip4);
+
+    learn_reverse_coa_identifiers(c, msg);
+    radmsg_free(msg);
+}
+
+static int remembered(struct client *c) {
+    return _internal_reverse_coa_identifier_count(c);
+}
+
+static time_t seen_of(struct client *c, const char *realm, uint8_t kind, const char *value) {
+    return _internal_reverse_coa_identifier_seen(c, realm, kind, value, strlen(value));
+}
+
+static time_t seen_ip4(struct client *c, const char *realm, const char *ip4) {
+    struct in_addr a;
+
+    inet_pton(AF_INET, ip4, &a);
+    return _internal_reverse_coa_identifier_seen(c, realm, REVERSE_COA_ID_NASIP4, &a, 4);
+}
+
+/* the client the request was sent to answers it, so nothing stays in flight */
+static void answered(struct request *rq) {
+    struct radmsg *ack;
+
+    if (!rq)
+        return;
+    if (rq->from) {
+        ack = radmsg_init(rq->replybuf[0] == RAD_Disconnect_Request ? RAD_Disconnect_ACK : RAD_CoA_ACK, rq->newid, NULL);
+        forward_coa_response(rq->from, ack);
+        radmsg_free(ack);
+    }
+    freerq(rq);
 }
 
 /* routes msg from server and frees it */
@@ -1020,12 +1076,30 @@ int main(int argc, char *argv[]) {
                 test_ok(r2 == r1 && unas->reverse_coa_rqs[id].tries == 3 && !sentcount, "third try after 10 s, nothing answered yet");
                 if (r2)
                     freerq(r2);
+                /* expired: the nas is one candidate of its realm, the proxies of the realm
+                   follow it; silent too, the server gets a 502 */
                 unas->reverse_coa_rqs[id].expiry.tv_sec = time(NULL) - 1;
                 reverse_coa_expire_client(unas);
-                test_ok(!queued(unas) && !unas->reverse_coa_pending && sentcount == 1, "expired: not sent again, 502 to the server");
+                r2 = queued(p1);
+                test_ok(!queued(unas) && !unas->reverse_coa_pending && !sentcount && r2 && r2->rqid == 90, "expired: not sent again, the proxy of the realm gets a fresh request");
+                if (r2)
+                    p1->reverse_coa_rqs[r2->newid].expiry.tv_sec = time(NULL) - 1;
+                reverse_coa_expire_client(p1);
+                {
+                    struct request *r3 = queued(p2);
+
+                    if (r3)
+                        p2->reverse_coa_rqs[r3->newid].expiry.tv_sec = time(NULL) - 1;
+                    reverse_coa_expire_client(p2);
+                    test_ok(r3 && !queued(p2) && sentcount == 1, "the proxies silent too: 502 to the server");
+                    if (r3)
+                        freerq(r3);
+                }
                 back = buf2radmsg(sentbuf, sentlen, secret, secretlen, NULL);
                 test_ok(back && back->code == RAD_CoA_NAK && back->id == 90, "nak under the original id");
                 radmsg_free(back);
+                if (r2)
+                    freerq(r2);
                 freerq(r1);
                 freeclient(unas);
 
@@ -1236,7 +1310,7 @@ int main(int argc, char *argv[]) {
        not reachable here, it needs the global client block list */
     {
         static char *edgerealm[] = {"Example.COM", NULL};
-        struct client *edge = newclienttype(RAD_TLS, "edge", NULL, edgerealm, "192.0.2.61");
+        struct client *edge;
         struct radmsg *msg, *sent, *resp, *back;
         struct request *rq;
         struct tlv *ps;
@@ -1277,7 +1351,8 @@ int main(int argc, char *argv[]) {
             strcpy(nas->token, saved);
         }
 
-        /* the proxy's own 502 after no answer carries it too */
+        /* the proxy's own 502 after no answer carries it too (the nas is the realm's only
+           candidate here, the proxy below comes after) */
         msg = request(RAD_Disconnect_Request, 73, "1example.com", "nas-1");
         radmsg_add(msg, maketlv(RAD_Attr_Proxy_State, 4, (void *)"\xde\xad\xbe\xef"), 0);
         memcpy(auth, msg->auth, 16);
@@ -1295,6 +1370,7 @@ int main(int argc, char *argv[]) {
         freerq(rq);
 
         /* a proxy of the realm gets it as it came and its answer is relayed with the one copy */
+        edge = newclienttype(RAD_TLS, "edge", NULL, edgerealm, "192.0.2.61");
         msg = request(RAD_Disconnect_Request, 74, "1example.com", "nas-9");
         radmsg_add(msg, maketlv(RAD_Attr_Proxy_State, 4, (void *)"\xde\xad\xbe\xef"), 0);
         memcpy(auth, msg->auth, 16);
@@ -1322,6 +1398,452 @@ int main(int argc, char *argv[]) {
         radmsg_free(resp);
         freerq(rq);
         freeclient(edge);
+    }
+
+    /* what a proxy connection has carried: learned from its requests, under the realm */
+    {
+        static char *tworealms[] = {"Example.COM", "other.example", NULL};
+        struct client *p1 = newclienttype(RAD_TLS, "p1", NULL, literalrealm, "192.0.2.71");
+        struct client *p2 = newclienttype(RAD_TLS, "p2", NULL, tworealms, "192.0.2.72");
+        struct client *wide = newclienttype(RAD_TLS, "wide", NULL, regexprealm, "192.0.2.73");
+        struct client *fleet = newclienttype(RAD_TLS, "fleet", "/^store-/", literalrealm, "192.0.2.74");
+        struct radmsg *msg;
+        time_t t;
+        char longoni[REVERSE_COA_ONI_MAX + 2], label[40];
+        int i;
+
+        carry(p1, "1example.com", "store-17", "oni-a", "10.0.0.1");
+        test_eq(3, remembered(p1), "an access-request leaves three identifiers");
+        test_ok(seen_of(p1, "example.com", REVERSE_COA_ID_ONI, "oni-a") && seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "store-17") &&
+                    seen_ip4(p1, "example.com", "10.0.0.1"),
+                "operator-nas-identifier, nas-identifier and address, under the realm");
+        t = seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "store-17");
+        _internal_reverse_coa_identifier_set_seen(p1, "example.com", REVERSE_COA_ID_NASID, "store-17", 8, t - 100);
+        carry(p1, "1example.com", "store-17", "oni-a", "10.0.0.1");
+        test_ok(remembered(p1) == 3 && seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "store-17") >= t, "the same again: refreshed, not doubled");
+        msg = carried(RAD_Accounting_Request, 2, "1example.com", "store-18", NULL, 0, NULL);
+        learn_reverse_coa_identifiers(p1, msg);
+        radmsg_free(msg);
+        test_eq(4, remembered(p1), "an accounting-request too");
+
+        /* status-server: nas identification only, under the block's literal realms, with a message-authenticator */
+        msg = carried(RAD_Status_Server, 3, NULL, "probe-1", "oni-b", 5, "10.0.0.9");
+        msg->authstate = RSP_RADMSG_VALID;
+        learn_reverse_coa_status_server(p2, msg);
+        test_eq(0, remembered(p2), "status-server without message-authenticator: nothing");
+        msg->authstate = RSP_RADMSG_MSGAUTH_VALID;
+        learn_reverse_coa_status_server(p2, msg);
+        test_eq(4, remembered(p2), "status-server: nas-identifier and address under each literal realm");
+        test_ok(seen_of(p2, "example.com", REVERSE_COA_ID_NASID, "probe-1") && seen_of(p2, "other.example", REVERSE_COA_ID_NASID, "probe-1") &&
+                    !seen_of(p2, "example.com", REVERSE_COA_ID_ONI, "oni-b"),
+                "both realms, no operator-nas-identifier from it");
+        learn_reverse_coa_status_server(wide, msg);
+        test_eq(0, remembered(wide), "a block registered by regexp only learns nothing from status-server");
+        radmsg_free(msg);
+
+        /* the realm name is no identifier; the block must be registered for the realm;
+           without operator-name nothing */
+        carry(p1, "1example.com", "Example.com", "oni-c", NULL);
+        test_ok(!seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "Example.com") && seen_of(p1, "example.com", REVERSE_COA_ID_ONI, "oni-c"),
+                "a nas-identifier equal to the realm is not kept, the rest is");
+        carry(wide, "1ap.example.net", "example.net", NULL, NULL);
+        test_eq(1, remembered(wide), "a regexp realm: the realm as operator-name carries it is excluded only");
+        {
+            static char *ns4realm[] = {"4EXAMPLE:XX", NULL};
+            struct client *ns4 = newclienttype(RAD_TLS, "ns4", NULL, ns4realm, "192.0.2.78");
+
+            carry(ns4, "4EXAMPLE:XX", "EXAMPLE:XX", NULL, "10.0.0.8");
+            test_ok(!seen_of(ns4, "4EXAMPLE:XX", REVERSE_COA_ID_NASID, "EXAMPLE:XX") && seen_ip4(ns4, "4EXAMPLE:XX", "10.0.0.8"),
+                    "a nas-identifier equal to the operator-name without its namespace octet is not kept");
+            freeclient(ns4);
+        }
+        carry(p2, "1ap.example.net", "other.example", NULL, "10.0.0.5");
+        test_ok(!seen_of(p2, "ap.example.net", REVERSE_COA_ID_NASID, "other.example") && !seen_ip4(p2, "ap.example.net", "10.0.0.5"),
+                "a realm the block is not registered for: nothing");
+        carry(p2, "4EXAMPLE:XX", "example.org", NULL, NULL);
+        test_eq(4, remembered(p2), "an operator-name realm the block is not registered for: nothing");
+        carry(p1, NULL, "store-19", "oni-d", "10.0.0.2");
+        test_ok(!seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "store-19"), "without operator-name nothing is learned");
+
+        /* lengths and shapes of the operator-nas-identifier */
+        memset(longoni, 'x', sizeof(longoni));
+        msg = carried(RAD_Access_Request, 4, "1example.com", NULL, longoni, REVERSE_COA_ONI_MAX, NULL);
+        learn_reverse_coa_identifiers(p1, msg);
+        radmsg_free(msg);
+        test_ok(_internal_reverse_coa_identifier_seen(p1, "example.com", REVERSE_COA_ID_ONI, longoni, REVERSE_COA_ONI_MAX), "64 octets learned");
+        msg = carried(RAD_Access_Request, 5, "1example.com", NULL, longoni, REVERSE_COA_ONI_MAX + 1, NULL);
+        learn_reverse_coa_identifiers(p1, msg);
+        radmsg_free(msg);
+        test_ok(!_internal_reverse_coa_identifier_seen(p1, "example.com", REVERSE_COA_ID_ONI, longoni, REVERSE_COA_ONI_MAX + 1), "65 octets not learned");
+        msg = carried(RAD_Access_Request, 6, "1example.com", NULL, "first", 5, NULL);
+        radmsg_add(msg, makeexttlv(RAD_ExtAttr_Operator_NAS_Identifier, 6, (void *)"second"), 0);
+        learn_reverse_coa_identifiers(p1, msg);
+        radmsg_free(msg);
+        test_ok(seen_of(p1, "example.com", REVERSE_COA_ID_ONI, "first") && !seen_of(p1, "example.com", REVERSE_COA_ID_ONI, "second"), "the first instance only");
+        carry(p1, "1example.com", "oni-a", NULL, NULL);
+        test_ok(seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "oni-a") && seen_of(p1, "example.com", REVERSE_COA_ID_ONI, "oni-a"), "the same octets as two kinds are two entries");
+
+        /* addresses that name nothing outside their host; a v4-mapped v6 address is v4 */
+        i = remembered(p1);
+        carry(p1, "1example.com", NULL, NULL, "127.0.0.1");
+        carry(p1, "1example.com", NULL, NULL, "0.0.0.0");
+        carry(p1, "1example.com", NULL, NULL, "169.254.1.1");
+        carry(p1, "1example.com", NULL, NULL, "224.0.0.1");
+        test_eq(i, remembered(p1), "loopback, unspecified, link-local and multicast v4 not kept");
+        {
+            static const uint8_t mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 3};
+            static const uint8_t ll[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+            static const uint8_t ula[16] = {0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7};
+
+            msg = carried(RAD_Access_Request, 7, "1example.com", NULL, NULL, 0, NULL);
+            radmsg_add(msg, maketlv(RAD_Attr_NAS_IPv6_Address, 16, (void *)mapped), 0);
+            learn_reverse_coa_identifiers(p1, msg);
+            radmsg_free(msg);
+            test_ok(seen_ip4(p1, "example.com", "10.0.0.3"), "a v4-mapped nas-ipv6-address is kept as the v4 address");
+            msg = carried(RAD_Access_Request, 8, "1example.com", NULL, NULL, 0, NULL);
+            radmsg_add(msg, maketlv(RAD_Attr_NAS_IPv6_Address, 16, (void *)ll), 0);
+            learn_reverse_coa_identifiers(p1, msg);
+            radmsg_free(msg);
+            test_ok(!_internal_reverse_coa_identifier_seen(p1, "example.com", REVERSE_COA_ID_NASIP6, ll, 16), "a link-local v6 address not kept");
+            msg = carried(RAD_Access_Request, 9, "1example.com", NULL, NULL, 0, NULL);
+            radmsg_add(msg, maketlv(RAD_Attr_NAS_IPv6_Address, 16, (void *)ula), 0);
+            learn_reverse_coa_identifiers(p1, msg);
+            radmsg_free(msg);
+            test_ok(_internal_reverse_coa_identifier_seen(p1, "example.com", REVERSE_COA_ID_NASIP6, ula, 16), "a routable v6 address kept");
+        }
+
+        /* not a proxy of a realm: nothing; off: nothing */
+        carry(nas, "1example.com", "store-20", "oni-e", NULL);
+        test_eq(0, remembered(nas), "a nas learns nothing into the set");
+        p2->conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_OFF;
+        carry(p2, "1example.com", "store-21", NULL, NULL);
+        test_ok(!seen_of(p2, "example.com", REVERSE_COA_ID_NASID, "store-21"), "off: nothing learned");
+        p2->conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_UNSET;
+
+        /* a fleet block: a status-server fills the empty slot only, and never the token */
+        {
+            char token[REVERSE_COA_TOKEN_LEN + 1];
+
+            strcpy(token, fleet->token);
+            msg = carried(RAD_Status_Server, 10, NULL, "store-1", NULL, 0, "10.0.0.1");
+            msg->authstate = RSP_RADMSG_MSGAUTH_VALID;
+            learn_reverse_coa_status_server(fleet, msg);
+            radmsg_free(msg);
+            test_ok(fleet->nas_identifier_seen_len == 7 && !memcmp(fleet->nas_identifier_seen, "store-1", 7) && fleet->nas_addr_seen_set, "status-server fills an empty fleet slot");
+            msg = carried(RAD_Status_Server, 11, NULL, "store-2", NULL, 0, "10.0.0.2");
+            msg->authstate = RSP_RADMSG_MSGAUTH_VALID;
+            learn_reverse_coa_status_server(fleet, msg);
+            radmsg_free(msg);
+            test_ok(!memcmp(fleet->nas_identifier_seen, "store-1", 7) && !strcmp(token, fleet->token) && !remembered(fleet), "a second one does not overwrite it, the token stays, no set");
+        }
+
+        /* the bound: the oldest entry of the lowest precedence goes first */
+        {
+            struct client *big = newclienttype(RAD_TLS, "big", NULL, literalrealm, "192.0.2.75");
+
+            carry(big, "1example.com", NULL, "oni-keep", "10.0.0.1");
+            _internal_reverse_coa_identifier_set_seen(big, "example.com", REVERSE_COA_ID_ONI, "oni-keep", 8, 1);
+            for (i = 0; i < REVERSE_COA_IDENTIFIERS - 2; i++) {
+                snprintf(label, sizeof(label), "s%06d", i);
+                carry(big, "1example.com", label, NULL, NULL);
+            }
+            test_eq(REVERSE_COA_IDENTIFIERS, remembered(big), "full");
+            _internal_reverse_coa_identifier_set_seen(big, "example.com", REVERSE_COA_ID_NASID, "s000000", 7, 2);
+            _internal_reverse_coa_identifier_set_seen(big, "example.com", REVERSE_COA_ID_NASID, "s000001", 7, 3);
+            carry(big, "1example.com", "new-1", NULL, NULL);
+            test_ok(remembered(big) == REVERSE_COA_IDENTIFIERS && !seen_ip4(big, "example.com", "10.0.0.1") && seen_of(big, "example.com", REVERSE_COA_ID_NASID, "new-1"),
+                    "at the bound the address entry goes first");
+            carry(big, "1example.com", "s000000", NULL, NULL); /* refreshed: no longer the oldest */
+            carry(big, "1example.com", "new-2", NULL, NULL);
+            test_ok(seen_of(big, "example.com", REVERSE_COA_ID_NASID, "s000000") && !seen_of(big, "example.com", REVERSE_COA_ID_NASID, "s000001"),
+                    "then the oldest nas-identifier entry, not the refreshed one");
+            test_ok(seen_of(big, "example.com", REVERSE_COA_ID_ONI, "oni-keep"), "the operator-nas-identifier entry outlives them");
+            freeclient(big);
+        }
+
+        free_reverse_coa_identifiers(p1);
+        test_ok(!p1->identifiers && !remembered(p1), "freed with the connection");
+        freeclient(fleet);
+        freeclient(wide);
+        freeclient(p2);
+        freeclient(p1);
+    }
+
+    /* the connection that carried the identifier gets the request first */
+    {
+        struct client *p1 = newclienttype(RAD_TLS, "p1", NULL, literalrealm, "192.0.2.71");
+        struct client *p2 = newclienttype(RAD_TLS, "p2", NULL, literalrealm, "192.0.2.72");
+        struct client *p3 = newclienttype(RAD_TLS, "p3", NULL, literalrealm, "192.0.2.73");
+        struct client *first;
+        struct radmsg *nak;
+        struct request *rq, *rq2;
+        int i;
+
+        /* nothing learned: the order they registered */
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 80, "1example.com", "store-17", "oni-a", 5, NULL)), "nothing learned");
+        rq = queued(p1);
+        test_ok(rq && !queued(p2) && !queued(p3), "the first registered");
+        answered(rq);
+
+        carry(p2, "1example.com", "store-17", "oni-a", "10.0.0.1");
+        carry(p3, "1example.com", "store-18", "oni-b", "10.0.0.2");
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 81, "1example.com", NULL, "oni-a", 5, NULL)), "by operator-nas-identifier");
+        rq = queued(p2);
+        test_ok(rq && !queued(p1) && !queued(p3), "the connection that carried it");
+        /* the others follow in the plan: a 502 moves the request on, to p1 then p3 */
+        nak = radmsg_init(RAD_CoA_NAK, rq ? rq->newid : 0, NULL);
+        radmsg_add(nak, make_error_cause_tlv(RAD_Err_Request_Not_Routable), 0);
+        sentcount = 0;
+        test_ok(forward_coa_response(p2, nak) && !sentcount, "its 502 is not the answer");
+        rq2 = queued(p1);
+        test_ok(rq2 && rq2->rqid == 81 && !queued(p3), "the next in registration order gets a fresh request");
+        radmsg_free(nak);
+        answered(rq);
+        answered(rq2);
+
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 82, "1example.com", "store-18", NULL, 0, NULL)), "by nas-identifier");
+        rq = queued(p3);
+        test_ok(rq != NULL, "the connection that carried the nas-identifier");
+        test_ok(!queued(p1), "nothing at the first registered");
+        test_ok(!queued(p2), "nothing at the one that carried the other");
+        answered(rq);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 83, "1example.com", NULL, NULL, 0, "10.0.0.2")), "by address");
+        rq = queued(p3);
+        test_ok(rq && !queued(p1) && !queued(p2), "the connection that carried the address");
+        answered(rq);
+
+        /* precedence: the operator-nas-identifier on p2, the nas-identifier on p3 */
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 84, "1example.com", "store-18", "oni-a", 5, NULL)), "both identifiers");
+        rq = queued(p2);
+        test_ok(rq && !queued(p3), "operator-nas-identifier before nas-identifier");
+        answered(rq);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 85, "1example.com", "store-18", "oni-z", 5, "10.0.0.1")), "an unknown operator-nas-identifier, nas-identifier and address");
+        rq = queued(p3);
+        test_ok(rq && !queued(p2), "nas-identifier before address");
+        answered(rq);
+
+        /* recency: both carried it, the one that carried it last first */
+        carry(p1, "1example.com", "store-18", NULL, NULL);
+        _internal_reverse_coa_identifier_set_seen(p3, "example.com", REVERSE_COA_ID_NASID, "store-18", 8, time(NULL) - 60);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 86, "1example.com", "store-18", NULL, 0, NULL)), "two carried it");
+        rq = queued(p1);
+        test_ok(rq && !queued(p3), "the more recent one first");
+        answered(rq);
+        _internal_reverse_coa_identifier_set_seen(p1, "example.com", REVERSE_COA_ID_NASID, "store-18", 8, time(NULL) - 120);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 87, "1example.com", "store-18", NULL, 0, NULL)), "the other is more recent now");
+        rq = queued(p3);
+        test_ok(rq && !queued(p1), "and goes first");
+        answered(rq);
+
+        /* a nas-identifier every connection of the realm carried: the most recent carrier
+           still, as for any duplicate (the realm-name case the proxy cannot recognise ends
+           here too, with the others behind it in the plan) */
+        carry(p2, "1example.com", "common", NULL, NULL);
+        carry(p1, "1example.com", "common", NULL, NULL);
+        carry(p3, "1example.com", "common", NULL, NULL);
+        _internal_reverse_coa_identifier_set_seen(p1, "example.com", REVERSE_COA_ID_NASID, "common", 6, time(NULL) - 100);
+        _internal_reverse_coa_identifier_set_seen(p3, "example.com", REVERSE_COA_ID_NASID, "common", 6, time(NULL) - 50);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 100, "1example.com", "common", NULL, 0, NULL)), "all carried it");
+        rq = queued(p2);
+        test_ok(rq && !queued(p3) && !queued(p1), "every connection carried it: the most recent carrier, as for any duplicate");
+        answered(rq);
+
+        /* the realm is in the key */
+        {
+            static char *bothrealms[] = {"Example.COM", "other.example", NULL};
+            struct client *p4 = newclienttype(RAD_TLS, "p4", NULL, bothrealms, "192.0.2.74");
+
+            carry(p4, "1other.example", "store-17", NULL, NULL);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 88, "1example.com", "store-17", NULL, 0, NULL)), "learned under another realm");
+            rq = queued(p2);
+            test_ok(rq && !queued(p4), "does not count: the connection that carried it under this realm");
+            answered(rq);
+            freeclient(p4);
+        }
+
+        /* a nas named by the request and a proxy that carried its operator-nas-identifier */
+        carry(p1, "1example.com", "store-30", "nas-1", "10.0.0.7");
+        nas->last_request = time(NULL);
+        _internal_reverse_coa_identifier_set_seen(p1, "example.com", REVERSE_COA_ID_ONI, "nas-1", 5, nas->last_request);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 89, "1example.com", "nas-1", "nas-1", 5, NULL)), "nas named, proxy carried the same value");
+        rq = queued(nas);
+        first = rq ? nas : NULL;
+        if (!rq)
+            rq = queued(p1);
+        test_ok(rq && first == nas, "equal class, the nas registered first wins the tie");
+        answered(rq);
+        _internal_reverse_coa_identifier_set_seen(p1, "example.com", REVERSE_COA_ID_ONI, "nas-1", 5, time(NULL) + 5);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 90, "1example.com", "nas-1", "nas-1", 5, NULL)), "the proxy carried it more recently");
+        rq = queued(p1);
+        test_ok(rq && !queued(nas), "and goes first");
+        answered(rq);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 91, "1example.com", "nas-1", NULL, 0, NULL)), "named by nas-identifier only");
+        rq = queued(nas);
+        test_ok(rq && !queued(p1), "the nas before every proxy");
+        answered(rq);
+        /* a 502 from the nas moves the request to the proxy after it in the plan */
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 92, "1example.com", "nas-1", NULL, 0, NULL)), "named nas in a plan");
+        rq = queued(nas);
+        nak = radmsg_init(RAD_CoA_NAK, rq ? rq->newid : 0, NULL);
+        radmsg_add(nak, make_error_cause_tlv(RAD_Err_Request_Not_Routable), 0);
+        sentcount = 0;
+        test_ok(forward_coa_response(nas, nak) && !sentcount, "a 502 from the nas connection is not relayed");
+        rq2 = queued(p1);
+        test_ok(rq2 && rq2->rqid == 92, "the proxy after it gets a fresh request");
+        radmsg_free(nak);
+        answered(rq);
+        answered(rq2);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 93, "1example.com", "nas-1", NULL, 0, NULL)), "named nas again");
+        rq = queued(nas);
+        nak = radmsg_init(RAD_CoA_NAK, rq ? rq->newid : 0, NULL);
+        radmsg_add(nak, make_error_cause_tlv(RAD_Err_NAS_Identification_Mismatch), 0);
+        sentcount = 0;
+        test_ok(forward_coa_response(nas, nak) && sentcount == 1 && !queued(p1), "its 403 is relayed");
+        radmsg_free(nak);
+        answered(rq);
+
+        /* the modes: off and log keep the order they registered */
+        for (i = 0; i < 2; i++) {
+            p1->conf->reverse_coa_identifiers = p2->conf->reverse_coa_identifiers = p3->conf->reverse_coa_identifiers =
+                i ? RSP_REVERSE_COA_IDENTIFIERS_LOG : RSP_REVERSE_COA_IDENTIFIERS_OFF;
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 94 + i, "1example.com", "store-18", NULL, 0, NULL)), i ? "log" : "off");
+            rq = queued(p1);
+            test_ok(rq && !queued(p3), i ? "log: routed as before" : "off: routed as before");
+            answered(rq);
+        }
+        p1->conf->reverse_coa_identifiers = p2->conf->reverse_coa_identifiers = p3->conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_UNSET;
+
+        /* a nas with a NASidentifier longer than a learned value may be, named by it in
+           the operator-nas-identifier: routed, and nothing to print for the key */
+        {
+            static char longid[80];
+            struct client *longnas;
+
+            memset(longid, 'n', sizeof(longid) - 1);
+            longnas = newclient("longnas", longid, literalrealm, "192.0.2.99");
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 101, "1example.com", NULL, longid, sizeof(longid) - 1, NULL)), "a 79-octet operator-nas-identifier naming a configured nas");
+            rq = queued(longnas);
+            test_ok(rq && !queued(p1), "the nas, by its NASidentifier");
+            answered(rq);
+            freeclient(longnas);
+        }
+
+        /* the connection that carried it goes away: the next carrier, then the rest in the
+           order they registered; nothing remembers what only it carried */
+        carry(p2, "1example.com", "store-18", NULL, NULL);
+        carry(p3, "1example.com", "store-99", NULL, NULL);
+        freeclient(p3);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 96, "1example.com", "store-18", NULL, 0, NULL)), "carrier gone");
+        rq = queued(p2);
+        test_ok(rq && !queued(p1), "the one that carried it last among the rest");
+        answered(rq);
+        test_eq(0, dispatch(server, carried(RAD_CoA_Request, 97, "1example.com", "store-99", NULL, 0, NULL)), "what only the gone one carried");
+        rq = queued(p1);
+        test_ok(rq && !queued(p2), "nothing remembers it: the order they registered");
+        answered(rq);
+
+        /* a regexp-registered proxy that carried the identifier beats a literal one that did not */
+        {
+            static char *catchall[] = {"/\\.biz$/", NULL}, *named[] = {"example.biz", NULL};
+            struct client *w = newclienttype(RAD_TLS, "w", NULL, catchall, "192.0.2.51");
+            struct client *e = newclienttype(RAD_TLS, "e", NULL, named, "192.0.2.52");
+
+            carry(w, "1example.biz", "store-40", NULL, NULL);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 97, "1example.biz", "store-40", NULL, 0, NULL)), "regexp carried it");
+            rq = queued(w);
+            test_ok(rq && !queued(e), "the identifier counts above the kind of registration");
+            answered(rq);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 98, "1example.biz", "store-41", NULL, 0, NULL)), "nothing carried it");
+            rq = queued(e);
+            test_ok(rq && !queued(w), "literal before regexp as before");
+            answered(rq);
+            freeclient(e);
+            freeclient(w);
+        }
+
+        /* ten proxies, the identifier on the tenth: it is first */
+        {
+            struct client *many[10];
+
+            for (i = 0; i < 10; i++) {
+                char name[8], addr[24];
+
+                snprintf(name, sizeof(name), "m%d", i);
+                snprintf(addr, sizeof(addr), "192.0.2.%d", 100 + i);
+                many[i] = newclienttype(RAD_TLS, strdup(name), NULL, literalrealm, addr);
+            }
+            carry(many[9], "1example.com", "store-50", NULL, NULL);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 99, "1example.com", "store-50", NULL, 0, NULL)), "ten candidates");
+            rq = queued(many[9]);
+            test_ok(rq && !queued(p1) && !queued(many[0]), "the tenth, which carried it, is first");
+            answered(rq);
+            for (i = 0; i < 10; i++) {
+                free(many[i]->conf->name);
+                freeclient(many[i]);
+            }
+        }
+
+        freeclient(p2);
+        freeclient(p1);
+    }
+
+    /* the cost of a populated realm: 50 connections with full sets, a hit on the last
+       and a miss on every kind; timings for the log, not asserted */
+    {
+        struct client *many[50];
+        struct request *rq;
+        struct radmsg *ack;
+        struct timeval t0, t1;
+        char label[40], addr[24];
+        int i, j, ok = 1;
+        long hit, miss;
+
+        for (i = 0; i < 50; i++) {
+            snprintf(label, sizeof(label), "c%02d", i);
+            snprintf(addr, sizeof(addr), "192.0.3.%d", i + 1);
+            many[i] = newclienttype(RAD_TLS, strdup(label), NULL, literalrealm, addr);
+            for (j = 0; j < REVERSE_COA_IDENTIFIERS; j++) {
+                snprintf(label, sizeof(label), "n%02d-%06d", i, j);
+                carry(many[i], "1example.com", label, NULL, NULL);
+            }
+        }
+        test_eq(REVERSE_COA_IDENTIFIERS, remembered(many[49]), "fifty full sets");
+        gettimeofday(&t0, NULL);
+        for (i = 0; i < 1000 && ok; i++) {
+            snprintf(label, sizeof(label), "n49-%06d", REVERSE_COA_IDENTIFIERS - 1);
+            ok = dispatch(server, carried(RAD_CoA_Request, i & 0xff, "1example.com", label, NULL, 0, NULL)) == 0;
+            rq = queued(many[49]);
+            ok = ok && rq != NULL;
+            if (rq) { /* answered, so the slot is free again */
+                ack = radmsg_init(RAD_CoA_ACK, rq->newid, NULL);
+                forward_coa_response(many[49], ack);
+                radmsg_free(ack);
+            }
+            freerq(rq);
+        }
+        gettimeofday(&t1, NULL);
+        hit = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec);
+        test_ok(ok, "a thousand hits on the last connection, each routed to it");
+        gettimeofday(&t0, NULL);
+        for (i = 0; i < 1000 && ok; i++) {
+            ok = dispatch(server, carried(RAD_CoA_Request, i & 0xff, "1example.com", "nowhere", "oni-none", 8, "10.9.9.9")) == 0;
+            rq = queued(many[0]);
+            ok = ok && rq != NULL;
+            if (rq) {
+                ack = radmsg_init(RAD_CoA_ACK, rq->newid, NULL);
+                forward_coa_response(many[0], ack);
+                radmsg_free(ack);
+            }
+            freerq(rq);
+        }
+        gettimeofday(&t1, NULL);
+        miss = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec);
+        test_ok(ok, "a thousand misses, each routed in registration order");
+        printf("# cost: %d connections x %d entries, hit %ld us per request, miss %ld us per request\n", 50, REVERSE_COA_IDENTIFIERS, hit / 1000, miss / 1000);
+        for (i = 0; i < 50; i++) {
+            free(many[i]->conf->name);
+            freeclient(many[i]);
+        }
     }
 
     freeclient(proxy);

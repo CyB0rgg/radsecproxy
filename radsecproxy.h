@@ -39,6 +39,11 @@
 #define REVERSE_COA_TOKEN_NASADDR 1 /* from its NAS-IP-Address or NAS-IPv6-Address */
 #define REVERSE_COA_TOKEN_PEER 2    /* from the address its requests come from */
 #define REVERSE_COA_TOKEN_KINDS 3
+#define REVERSE_COA_IDENTIFIERS 4096        /* identifiers a proxy connection remembers for routing, see reverse_coa.c */
+#define RSP_REVERSE_COA_IDENTIFIERS_UNSET 0 /* ReverseCoAIdentifierRouting: the basic option's value applies */
+#define RSP_REVERSE_COA_IDENTIFIERS_ON 1
+#define RSP_REVERSE_COA_IDENTIFIERS_OFF 2
+#define RSP_REVERSE_COA_IDENTIFIERS_LOG 3 /* learn and say what would be chosen, route as before */
 #define PSK_MIN_LENGTH 16
 #define RSP_SECRET_LEN_WARN 12
 /* Older OpenSSL API had a 256 byte limit; keep this limit to maximize compatibility*/
@@ -118,6 +123,7 @@ struct options {
     uint8_t verifyeap;
     uint8_t reqmsgauth;
     uint8_t protocolerror;
+    uint8_t reverse_coa_identifiers; /* ReverseCoAIdentifierRouting for the client blocks that do not set it */
 };
 
 struct commonprotoopts {
@@ -220,12 +226,14 @@ struct clsrvconf {
     uint8_t add_operator_nas_id;
     uint8_t reverse_coa_fallback;
     uint8_t reverse_coa_sibling; /* another proxy of this site: a reverse coa for a nas not here is handed to it, one it hands here is never handed on */
+    uint8_t reverse_coa_identifiers; /* ReverseCoAIdentifierRouting, RSP_REVERSE_COA_IDENTIFIERS_* */
 };
 
 #include "tlscommon.h"
 
 struct reverse_coa_route;
 struct reverse_coa_plan;
+struct reverse_coa_identifier;
 
 struct coa_dedup_slot {
     uint8_t occupied;
@@ -267,6 +275,11 @@ struct client {
     uint8_t nas_identifier_seen_len;
     struct sockaddr_storage nas_addr_seen;
     uint8_t nas_addr_seen_set;
+    /* what a proxy connection has carried, for routing a request back down it (reverse_coa.c) */
+    struct reverse_coa_identifier **identifiers;
+    int nidentifiers, maxidentifiers;
+    uint8_t identifiers_full_warned;
+    uint8_t identifier_toolong_warned;
 };
 
 struct server {
