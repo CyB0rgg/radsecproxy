@@ -1534,8 +1534,6 @@ int radsrv(struct request *rq) {
         goto exit;
 
     if (msg->code == RAD_Status_Server) {
-        /* before the answer, which frees the message; validated by its message-authenticator there */
-        learn_reverse_coa_status_server(from, msg);
         respond(rq, RAD_Access_Accept, NULL, 1);
         goto exit;
     }

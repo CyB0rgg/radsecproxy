@@ -51,7 +51,6 @@ int reverse_coa_compile_nas_identifier(struct clsrvconf *conf);
 void reverse_coa_free_nas_identifier(struct clsrvconf *conf);
 void learn_nas_identity(struct client *from, struct radmsg *msg);
 void learn_reverse_coa_identifiers(struct client *from, struct radmsg *msg);
-void learn_reverse_coa_status_server(struct client *from, struct radmsg *msg);
 void free_reverse_coa_identifiers(struct client *client);
 void reverse_coa_client_gone(struct client *client);
 void reverse_coa_check_config(struct list *clconfs, uint8_t level);

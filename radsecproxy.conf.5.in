@@ -695,11 +695,9 @@ Can be specified multiple times.
 .RS
 Remember the identifiers a connection of this block has carried, and route by them:
 the Operator-NAS-Identifier of its Access-Request and Accounting-Request, and the
-NAS-Identifier, NAS-IP-Address and NAS-IPv6-Address of those and of its Status-Server
-(RFC 5997 section 3, with a valid Message-Authenticator), each under the Operator-Name
-realm of the request (a Status-Server carries none: its values go under the block's
-literal \fBReverseCoAOperatorRealm\fR values, one entry per value, and a block registered
-by regexp only learns nothing from it). A CoA-Request or Disconnect-Request for the
+NAS-Identifier, NAS-IP-Address and NAS-IPv6-Address of those, each under the
+Operator-Name realm of the request. Status-Server packets are answered and not used for
+routing (RFC 5997 section 1). A CoA-Request or Disconnect-Request for the
 realm then goes first to a connection that has carried an identifier the request
 carries, Operator-NAS-Identifier before NAS-Identifier before an address, the connection
 that carried it most recently first, then to the other proxies of the realm in the order
@@ -714,7 +712,7 @@ Operator-NAS-Identifier of a request counts, up to 64 octets (RFC 8559 section 3
 an address that names nothing outside its host or link (unspecified, loopback,
 link-local, multicast) is not kept, a v4-mapped NAS-IPv6-Address is kept as the v4
 address. Values are as forwarded, after \fBrewriteIn\fR and the server's
-\fBrewriteOut\fR; a Status-Server's as received. Entries are discarded when the
+\fBrewriteOut\fR. Entries are discarded when the
 connection closes, and with the process: a change of this option takes effect at the
 next start, after which each connection teaches its identifiers again with its first
 requests. A connection keeps at most 4096, the oldest address entries dropped first, then
@@ -723,10 +721,10 @@ the first time on each connection. Two connections that carried the same identif
 the request goes to the one that carried it last, and a 503 from it ends the walk; give
 each NAS a NAS-Identifier of its own (RFC 2865 section 5.32). A connection that died
 unnoticed is preferred for every identifier it carried until \fBidleTimeout\fR closes it:
-set \fBtcpKeepalive\fR on every block with this option. A radsecproxy edge's own
-Status-Server carries no NAS identification, so an edge is learned from its first
-forwarded request. Every request sent is logged at log level 4 with the connection it went
-to, as address and port, and why.
+set \fBtcpKeepalive\fR on every block with this option. A connection is learned from
+its first forwarded request, so a CoA arriving after a reconnection and before that
+request finds no match on it. Every request sent is logged at log level 4 with the
+connection it went to, as address and port, and why.
 .IP
 \fBlog\fR learns and scores but routes as before, and says which connection it would
 have chosen: at log level 4 on the line of every request sent, with the age of the
@@ -752,9 +750,8 @@ Given as \fI/regexp/\fR, the block is a fleet of NASes, typically sharing one cl
 certificate: each connection is the NAS whose own NAS-Identifier (admitted by the
 regexp) it has sent in its requests, or, when a NAS-Identifier is missing on either
 side, whose NAS-IP-Address or NAS-IPv6-Address it has sent. A connection that has sent
-neither a request nor a Status-Server carrying its NAS identification since it was
-established matches nothing yet; a Status-Server with a valid Message-Authenticator
-(RFC 5997 section 3) fills an empty slot and never replaces what a request taught. Two NASes on one
+no request carrying its NAS identification since it was established matches nothing
+yet; Status-Server packets are not used for this. Two NASes on one
 certificate and one address that also send the same NAS-Identifier cannot be told
 apart; give each NAS its own certificate where you can.
 .IP
@@ -1211,8 +1208,8 @@ NASes the request names and proxies of the realm alike, the connections that hav
 carried an identifier the request carries go first, one that carried its
 Operator-NAS-Identifier before one that carried its NAS-Identifier before one that
 carried its address, the connection that carried it most recently first
-(\fBReverseCoAIdentifierRouting\fR, learned from the Access-Request, Accounting-Request
-and Status-Server packets of each proxy connection; a NAS is known by its block or by
+(\fBReverseCoAIdentifierRouting\fR, learned from the Access-Request and
+Accounting-Request packets of each proxy connection; a NAS is known by its block or by
 what its own requests said); the rest follow in the order they
 registered, literal realm values before regexps, so a catch-all regexp does not take
 requests meant for a client registered by name. The proxy keeps no record of which

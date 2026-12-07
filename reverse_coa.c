@@ -1494,9 +1494,10 @@ static int client_carries_token(struct client *client, const char *token) {
 
 /* what a proxy connection has carried: the Operator-NAS-Identifier of its Access-Request
    and Accounting-Request, and the NAS-Identifier, NAS-IP-Address and NAS-IPv6-Address of
-   those and of its Status-Server, each under the Operator-Name realm of the request. a
-   CoA-Request or Disconnect-Request for the realm goes first to the connection that has
-   carried an identifier it carries, see try_send_to_realm_clients(). the octets follow
+   those, each under the Operator-Name realm of the request. Status-Server packets are
+   answered and not used for routing (rfc 5997 1). a CoA-Request or
+   Disconnect-Request for the realm goes first to the connection that has carried an
+   identifier it carries, see try_send_to_realm_clients(). the octets follow
    the struct in the same allocation, the realm first. guarded by the connection's
    reverse coa lock, freed with the connection */
 struct reverse_coa_identifier {
@@ -1744,45 +1745,6 @@ void learn_reverse_coa_identifiers(struct client *from, struct radmsg *msg) {
         }
     }
     learn_nas_identification(from, realm, msg);
-}
-
-/* a Status-Server, with the Message-Authenticator rfc 5997 3 requires of it: the nas
-   identification it carries (5997 3, it may), never an operator-nas-identifier (rfc 8559
-   3.4 keeps it out). it carries no Operator-Name, so on a proxy connection the entries
-   go under the block's literal realm values; a block registered by regexp only learns
-   nothing from it. on a NASidentifier /regexp/ fleet block it fills the connection's
-   slot while that is empty, so a nas whose first packet after reconnecting is a
-   Status-Server can be reached; it never replaces what a request taught */
-void learn_reverse_coa_status_server(struct client *from, struct radmsg *msg) {
-    struct tlv *attr;
-    struct sockaddr_storage addr;
-    int i, has_addr;
-
-    if (msg->authstate != RSP_RADMSG_MSGAUTH_VALID)
-        return;
-    if (from->conf->nas_identifier_regex) {
-        attr = radmsg_gettype(msg, RAD_Attr_NAS_Identifier);
-        if (attr && !attr->l)
-            attr = NULL;
-        has_addr = reverse_coa_nas_addr(msg, &addr);
-        pthread_mutex_lock(&from->reverse_coa_lock);
-        if (attr && !from->nas_identifier_seen_len) {
-            memcpy(from->nas_identifier_seen, attr->v, attr->l);
-            from->nas_identifier_seen[attr->l] = '\0';
-            from->nas_identifier_seen_len = attr->l;
-        }
-        if (has_addr && !from->nas_addr_seen_set) {
-            memcpy(&from->nas_addr_seen, &addr, sizeof(addr));
-            from->nas_addr_seen_set = 1;
-        }
-        pthread_mutex_unlock(&from->reverse_coa_lock);
-        return;
-    }
-    if (!reverse_coa_learns(from))
-        return;
-    for (i = 0; from->conf->reverse_coa_realms[i]; i++)
-        if (from->conf->reverse_coa_realms[i][0] != '/')
-            learn_nas_identification(from, from->conf->reverse_coa_realms[i], msg);
 }
 
 void free_reverse_coa_identifiers(struct client *client) {

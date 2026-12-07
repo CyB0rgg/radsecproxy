@@ -1406,7 +1406,6 @@ int main(int argc, char *argv[]) {
         struct client *p1 = newclienttype(RAD_TLS, "p1", NULL, literalrealm, "192.0.2.71");
         struct client *p2 = newclienttype(RAD_TLS, "p2", NULL, tworealms, "192.0.2.72");
         struct client *wide = newclienttype(RAD_TLS, "wide", NULL, regexprealm, "192.0.2.73");
-        struct client *fleet = newclienttype(RAD_TLS, "fleet", "/^store-/", literalrealm, "192.0.2.74");
         struct radmsg *msg;
         time_t t;
         char longoni[REVERSE_COA_ONI_MAX + 2], label[40];
@@ -1425,21 +1424,6 @@ int main(int argc, char *argv[]) {
         learn_reverse_coa_identifiers(p1, msg);
         radmsg_free(msg);
         test_eq(4, remembered(p1), "an accounting-request too");
-
-        /* status-server: nas identification only, under the block's literal realms, with a message-authenticator */
-        msg = carried(RAD_Status_Server, 3, NULL, "probe-1", "oni-b", 5, "10.0.0.9");
-        msg->authstate = RSP_RADMSG_VALID;
-        learn_reverse_coa_status_server(p2, msg);
-        test_eq(0, remembered(p2), "status-server without message-authenticator: nothing");
-        msg->authstate = RSP_RADMSG_MSGAUTH_VALID;
-        learn_reverse_coa_status_server(p2, msg);
-        test_eq(4, remembered(p2), "status-server: nas-identifier and address under each literal realm");
-        test_ok(seen_of(p2, "example.com", REVERSE_COA_ID_NASID, "probe-1") && seen_of(p2, "other.example", REVERSE_COA_ID_NASID, "probe-1") &&
-                    !seen_of(p2, "example.com", REVERSE_COA_ID_ONI, "oni-b"),
-                "both realms, no operator-nas-identifier from it");
-        learn_reverse_coa_status_server(wide, msg);
-        test_eq(0, remembered(wide), "a block registered by regexp only learns nothing from status-server");
-        radmsg_free(msg);
 
         /* the realm name is no identifier; the block must be registered for the realm;
            without operator-name nothing */
@@ -1461,7 +1445,9 @@ int main(int argc, char *argv[]) {
         test_ok(!seen_of(p2, "ap.example.net", REVERSE_COA_ID_NASID, "other.example") && !seen_ip4(p2, "ap.example.net", "10.0.0.5"),
                 "a realm the block is not registered for: nothing");
         carry(p2, "4EXAMPLE:XX", "example.org", NULL, NULL);
-        test_eq(4, remembered(p2), "an operator-name realm the block is not registered for: nothing");
+        test_eq(0, remembered(p2), "an operator-name realm the block is not registered for: nothing");
+        carry(p2, "1other.example", "store-p2", NULL, NULL);
+        test_ok(remembered(p2) == 1 && seen_of(p2, "other.example", REVERSE_COA_ID_NASID, "store-p2"), "and its second realm it does learn");
         carry(p1, NULL, "store-19", "oni-d", "10.0.0.2");
         test_ok(!seen_of(p1, "example.com", REVERSE_COA_ID_NASID, "store-19"), "without operator-name nothing is learned");
 
@@ -1520,23 +1506,6 @@ int main(int argc, char *argv[]) {
         test_ok(!seen_of(p2, "example.com", REVERSE_COA_ID_NASID, "store-21"), "off: nothing learned");
         p2->conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_UNSET;
 
-        /* a fleet block: a status-server fills the empty slot only, and never the token */
-        {
-            char token[REVERSE_COA_TOKEN_LEN + 1];
-
-            strcpy(token, fleet->token);
-            msg = carried(RAD_Status_Server, 10, NULL, "store-1", NULL, 0, "10.0.0.1");
-            msg->authstate = RSP_RADMSG_MSGAUTH_VALID;
-            learn_reverse_coa_status_server(fleet, msg);
-            radmsg_free(msg);
-            test_ok(fleet->nas_identifier_seen_len == 7 && !memcmp(fleet->nas_identifier_seen, "store-1", 7) && fleet->nas_addr_seen_set, "status-server fills an empty fleet slot");
-            msg = carried(RAD_Status_Server, 11, NULL, "store-2", NULL, 0, "10.0.0.2");
-            msg->authstate = RSP_RADMSG_MSGAUTH_VALID;
-            learn_reverse_coa_status_server(fleet, msg);
-            radmsg_free(msg);
-            test_ok(!memcmp(fleet->nas_identifier_seen, "store-1", 7) && !strcmp(token, fleet->token) && !remembered(fleet), "a second one does not overwrite it, the token stays, no set");
-        }
-
         /* the bound: the oldest entry of the lowest precedence goes first */
         {
             struct client *big = newclienttype(RAD_TLS, "big", NULL, literalrealm, "192.0.2.75");
@@ -1563,7 +1532,6 @@ int main(int argc, char *argv[]) {
 
         free_reverse_coa_identifiers(p1);
         test_ok(!p1->identifiers && !remembered(p1), "freed with the connection");
-        freeclient(fleet);
         freeclient(wide);
         freeclient(p2);
         freeclient(p1);
@@ -1844,6 +1812,41 @@ int main(int argc, char *argv[]) {
             free(many[i]->conf->name);
             freeclient(many[i]);
         }
+    }
+
+    /* a status-server through radsrv(): answered, and nothing learned on a proxy block or a fleet block */
+    {
+        struct client *sc[2];
+        struct radmsg *msg;
+        struct request *rq, *reply;
+        struct in_addr a;
+        uint8_t zero[16] = {0}, *buf = NULL;
+        int len, i;
+
+        sc[0] = newclienttype(RAD_TLS, "sp", NULL, literalrealm, "192.0.2.99");
+        sc[1] = newclienttype(RAD_TLS, "sf", "/^store-/", literalrealm, "192.0.2.100");
+        inet_pton(AF_INET, "10.0.0.9", &a);
+        for (i = 0; i < 2; i++) {
+            msg = radmsg_init(RAD_Status_Server, 9, NULL);
+            radmsg_add(msg, maketlv(RAD_Attr_NAS_Identifier, 7, (void *)"store-9"), 0);
+            radmsg_add(msg, maketlv(RAD_Attr_NAS_IP_Address, 4, &a), 0);
+            radmsg_add(msg, maketlv(RAD_Attr_Message_Authenticator, 16, zero), 0);
+            len = radmsg2buf(msg, secret, secretlen, &buf);
+            radmsg_free(msg);
+            rq = newrequest();
+            rq->from = sc[i];
+            rq->buf = buf;
+            rq->buflen = len;
+            radsrv(rq);
+            reply = queued(sc[i]);
+            test_ok(reply && reply->replybuf && reply->replybuf[0] == RAD_Access_Accept, "status-server answered with an access-accept");
+            test_ok(!remembered(sc[i]) && !sc[i]->nas_identifier_seen_len && !sc[i]->nas_addr_seen_set && !sc[i]->last_request,
+                    "status-server: nothing learned, nothing refreshed");
+            freerq(reply);
+            removeclientrqs(sc[i]);
+        }
+        freeclient(sc[0]);
+        freeclient(sc[1]);
     }
 
     freeclient(proxy);
