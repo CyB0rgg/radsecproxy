@@ -718,8 +718,8 @@ before, whatever the value: a literal one compares each address with its peer ad
 a fleet reads NAS-IP-Address first. Values are as forwarded, after
 \fBrewriteIn\fR and the server's \fBrewriteOut\fR. Entries are discarded when the
 connection closes, and with the process: a change of this option takes effect at the
-next start, after which each connection teaches its identifiers again with its first
-requests. A connection keeps at most 4096, the oldest address entries dropped first, then
+next start, after which each connection is learned again from its first requests. A
+connection keeps at most 4096, the oldest address entries dropped first, then
 the oldest NAS-Identifier entries, an Operator-NAS-Identifier entry last, with a warning
 the first time on each connection. Two connections that carried the same identifier:
 the request goes to the one that carried it last, and a 503 from it ends the walk; give
