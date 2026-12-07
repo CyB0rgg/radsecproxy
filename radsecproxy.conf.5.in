@@ -779,12 +779,11 @@ thrown away. The candidates are walked one after the other: an answer may take t
 for each silent candidate, up to 8 of them, and each step parks a slot of the
 connection's 256. A NAS that holds one connection for authentication and one for
 accounting is two candidates that both carry its identifiers, so its silence costs two.
-The originating server's retransmission budget, in time and in count, must cover the
-walk, or it gives up while this proxy walks on (a FreeRADIUS reverse CoA home server's
-default \fBmrd\fR of 20 seconds is below the default 30 here, and its \fBmrc\fR of 5
-with \fBirt\fR 3 and \fBmrt\fR 16 gives up near 60 seconds whatever \fBmrd\fR allows);
-its retransmissions within \fBDuplicateInterval\fR follow the request to the candidate
-it is with.
+The originating server has to wait for the whole walk, or it gives up while this proxy
+walks on. FreeRADIUS 3.2 does not send a reverse CoA again over a RadSec connection and
+waits \fBmrd\fR seconds for the answer (default 30, at most 60), so it covers one
+silent candidate at the default here and not two. Retransmissions from an originator over
+udp within \fBDuplicateInterval\fR follow the request to the candidate it is with.
 .RE
 
 .BR "AddOperatorNASIdentifier (" on | off )
