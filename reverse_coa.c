@@ -1821,17 +1821,47 @@ int _internal_reverse_coa_identifier_set_seen(struct client *client, const char 
 
 /* the identifiers a request carries, taken once per dispatch: the first
    operator-nas-identifier when a connection could have learned it, the nas-identifier,
-   the address (NAS-IP-Address first, a v4-mapped NAS-IPv6-Address as v4) */
+   the address (NAS-IP-Address first, a v4-mapped NAS-IPv6-Address as v4). an address
+   the learner does not keep is no key either, so an unroutable NAS-IP-Address does not
+   hide the NAS-IPv6-Address beside it. the keys are for the entries proxy connections
+   learned; a nas block matches as before: a literal NASidentifier block compares both
+   addresses with its peer, a fleet block reads them as reverse_coa_nas_addr() does */
 struct identifier_keys {
     const uint8_t *oni, *nasid, *addr;
     uint8_t onilen, nasidlen, addrlen, addrkind;
     uint8_t onitoolong; /* the length of an operator-nas-identifier over 64 octets, left out */
     uint8_t addrbuf[16];
+    /* the request's address for the log lines, NAS-IP-Address first whatever its value:
+       what a nas was matched on, and an address that is no key */
+    uint8_t rawlen, rawkind;
+    uint8_t rawbuf[16];
 };
+
+/* an address attribute as the learner reads it, a v4-mapped NAS-IPv6-Address as v4;
+   1 if it is one, routable or not */
+static int identifier_addr(struct tlv *attr, int v6, uint8_t *buf, uint8_t *len, uint8_t *kind) {
+    struct in6_addr in6;
+
+    if (!attr || attr->l != (v6 ? 16 : 4))
+        return 0;
+    if (v6) {
+        memcpy(&in6, attr->v, 16);
+        if (!IN6_IS_ADDR_V4MAPPED(&in6)) {
+            memcpy(buf, attr->v, 16);
+            *len = 16;
+            *kind = REVERSE_COA_ID_NASIP6;
+            return 1;
+        }
+        memcpy(buf, attr->v + 12, 4);
+    } else
+        memcpy(buf, attr->v, 4);
+    *len = 4;
+    *kind = REVERSE_COA_ID_NASIP4;
+    return 1;
+}
 
 static void identifier_keys(struct radmsg *msg, struct identifier_keys *k) {
     struct tlv *attr;
-    struct in6_addr in6;
 
     memset(k, 0, sizeof(*k));
     attr = radmsg_getexttype(msg, RAD_ExtAttr_Operator_NAS_Identifier);
@@ -1845,28 +1875,15 @@ static void identifier_keys(struct radmsg *msg, struct identifier_keys *k) {
         k->nasid = attr->v;
         k->nasidlen = attr->l;
     }
-    attr = radmsg_gettype(msg, RAD_Attr_NAS_IP_Address);
-    if (attr && attr->l == 4) {
-        memcpy(k->addrbuf, attr->v, 4);
+    if (!identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IP_Address), 0, k->rawbuf, &k->rawlen, &k->rawkind))
+        identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IPv6_Address), 1, k->rawbuf, &k->rawlen, &k->rawkind);
+    if ((identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IP_Address), 0, k->addrbuf, &k->addrlen, &k->addrkind) &&
+         identifier_addr_routable(k->addrkind, k->addrbuf)) ||
+        (identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IPv6_Address), 1, k->addrbuf, &k->addrlen, &k->addrkind) &&
+         identifier_addr_routable(k->addrkind, k->addrbuf)))
         k->addr = k->addrbuf;
-        k->addrlen = 4;
-        k->addrkind = REVERSE_COA_ID_NASIP4;
-        return;
-    }
-    attr = radmsg_gettype(msg, RAD_Attr_NAS_IPv6_Address);
-    if (attr && attr->l == 16) {
-        memcpy(&in6, attr->v, 16);
-        if (IN6_IS_ADDR_V4MAPPED(&in6)) {
-            memcpy(k->addrbuf, attr->v + 12, 4);
-            k->addrlen = 4;
-            k->addrkind = REVERSE_COA_ID_NASIP4;
-        } else {
-            memcpy(k->addrbuf, attr->v, 16);
-            k->addrlen = 16;
-            k->addrkind = REVERSE_COA_ID_NASIP6;
-        }
-        k->addr = k->addrbuf;
-    }
+    else
+        k->addrlen = k->addrkind = 0;
 }
 
 /* the request's identifiers for a log line, in order of precedence */
@@ -1881,6 +1898,8 @@ static const char *identifier_keys_text(const struct identifier_keys *k, char *b
         n += snprintf(buf + n, size - n, "Operator-NAS-Identifier %d octets, over %d, ignored", k->onitoolong, REVERSE_COA_ONI_MAX);
     if (k->nasid && n < size)
         n += snprintf(buf + n, size - n, "%sNAS-Identifier %s", n ? ", " : "", identifier_text(REVERSE_COA_ID_NASID, k->nasid, k->nasidlen, text, sizeof(text)));
+    if (k->rawlen && (!k->addr || k->rawkind != k->addrkind || memcmp(k->rawbuf, k->addr, k->rawlen)) && n < size)
+        n += snprintf(buf + n, size - n, "%s%s %s (not a key)", n ? ", " : "", identifier_kind_name(k->rawkind), identifier_text(k->rawkind, k->rawbuf, k->rawlen, text, sizeof(text)));
     if (k->addr && n < size)
         n += snprintf(buf + n, size - n, "%s%s %s", n ? ", " : "", identifier_kind_name(k->addrkind), identifier_text(k->addrkind, k->addr, k->addrlen, text, sizeof(text)));
     if (!n)
@@ -2081,7 +2100,7 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
     char wouldname[96], chosen[96], text[320], peer[INET6_ADDRSTRLEN + 8], age[32];
     const uint8_t *key = NULL;
     uint8_t keykind = 0, keylen = 0;
-    int n = 0, nases = 0, connections = 0, scored = 0, order = 0, nseen = 0, pass, i, class = 0, mode, wouldclass = 0, wouldlogged = 0;
+    int n = 0, nases = 0, connections = 0, scored = 0, order = 0, nseen = 0, pass, i, class = 0, mode, wouldclass = 0, wouldlogged = 0, wouldnas = 0;
     int carried[4] = {0, 0, 0, 0}; /* connections by the class they matched */
     int result = RAD_Err_Request_Not_Routable;
 
@@ -2133,6 +2152,7 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
                             wouldclass = class;
                             wouldseen = seen;
                             wouldlogged = mode == RSP_REVERSE_COA_IDENTIFIERS_LOG;
+                            wouldnas = reverse_coa_final_hop(target);
                             snprintf(wouldname, sizeof(wouldname), "%s (%s)", target->conf->name, peer_string(target, peer, sizeof(peer)));
                         }
                     }
@@ -2184,10 +2204,15 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
             key = keys.nasid;
             keylen = keys.nasidlen;
             keykind = REVERSE_COA_ID_NASID;
-        } else {
+        } else if (keys.addr && !wouldnas) {
             key = keys.addr;
             keylen = keys.addrlen;
             keykind = keys.addrkind;
+        } else {
+            /* a nas is matched on the address as it reads it, a key or not */
+            key = keys.rawlen ? keys.rawbuf : NULL;
+            keylen = keys.rawlen;
+            keykind = keys.rawkind;
         }
         /* a nas matched by its configured NASidentifier against a value not kept as a key
            (an operator-nas-identifier over 64 octets) has nothing to print */

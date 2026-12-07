@@ -711,8 +711,12 @@ first candidate, with the others behind it. The first
 Operator-NAS-Identifier of a request counts, up to 64 octets (RFC 8559 section 3.4);
 an address that names nothing outside its host or link (unspecified, loopback,
 link-local, multicast) is not kept, a v4-mapped NAS-IPv6-Address is kept as the v4
-address. Values are as forwarded, after \fBrewriteIn\fR and the server's
-\fBrewriteOut\fR. Entries are discarded when the
+address. In a CoA-Request or Disconnect-Request an address that would not be kept is
+not matched against these entries either, so an unroutable NAS-IP-Address leaves the
+NAS-IPv6-Address beside it to decide. A NAS block (\fBNASidentifier\fR) matches as
+before, whatever the value: a literal one compares each address with its peer address,
+a fleet reads NAS-IP-Address first. Values are as forwarded, after
+\fBrewriteIn\fR and the server's \fBrewriteOut\fR. Entries are discarded when the
 connection closes, and with the process: a change of this option takes effect at the
 next start, after which each connection teaches its identifiers again with its first
 requests. A connection keeps at most 4096, the oldest address entries dropped first, then
@@ -751,8 +755,7 @@ certificate: each connection is the NAS whose own NAS-Identifier (admitted by th
 regexp) it has sent in its requests, or, when a NAS-Identifier is missing on either
 side, whose NAS-IP-Address or NAS-IPv6-Address it has sent. A connection that has sent
 no request carrying its NAS identification since it was established matches nothing
-yet; Status-Server packets are not used for this. Two NASes on one
-certificate and one address that also send the same NAS-Identifier cannot be told
+yet; Status-Server packets are not used for this. Two NASes on one certificate and one address that also send the same NAS-Identifier cannot be told
 apart; give each NAS its own certificate where you can.
 .IP
 An idle udp client is reached by NAS-IP-Address,

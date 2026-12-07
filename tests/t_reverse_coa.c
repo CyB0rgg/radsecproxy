@@ -1814,6 +1814,43 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* an unroutable NAS-IP-Address is no key, so the NAS-IPv6-Address beside it decides */
+    {
+        static const uint8_t ula[16] = {0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x21};
+        struct client *a1 = newclienttype(RAD_TLS, "a1", NULL, literalrealm, "192.0.2.93");
+        struct client *a2 = newclienttype(RAD_TLS, "a2", NULL, literalrealm, "192.0.2.94");
+        struct radmsg *msg;
+        struct request *rq;
+
+        msg = carried(RAD_Access_Request, 210, "1example.com", NULL, NULL, 0, NULL);
+        radmsg_add(msg, maketlv(RAD_Attr_NAS_IPv6_Address, 16, (void *)ula), 0);
+        learn_reverse_coa_identifiers(a2, msg);
+        radmsg_free(msg);
+        msg = carried(RAD_CoA_Request, 211, "1example.com", NULL, NULL, 0, "127.0.0.1");
+        radmsg_add(msg, maketlv(RAD_Attr_NAS_IPv6_Address, 16, (void *)ula), 0);
+        test_eq(0, dispatch(server, msg), "a coa with a loopback nas-ip-address and a routable nas-ipv6-address");
+        rq = queued(a2);
+        test_ok(rq && !queued(a1), "it goes to the connection that carried the nas-ipv6-address");
+        answered(rq);
+        /* the v4-mapped arm: a loopback NAS-IP-Address beside a v4-mapped routable address
+           the connection carried; the mapped address is the key */
+        {
+            static const uint8_t mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 77};
+
+            msg = carried(RAD_Access_Request, 212, "1example.com", NULL, NULL, 0, "10.0.0.77");
+            learn_reverse_coa_identifiers(a2, msg);
+            radmsg_free(msg);
+            msg = carried(RAD_CoA_Request, 213, "1example.com", NULL, NULL, 0, "127.0.0.1");
+            radmsg_add(msg, maketlv(RAD_Attr_NAS_IPv6_Address, 16, (void *)mapped), 0);
+            test_eq(0, dispatch(server, msg), "a coa with a loopback nas-ip-address and a v4-mapped routable one");
+            rq = queued(a2);
+            test_ok(rq && !queued(a1), "it goes to the connection that carried the v4 address");
+            answered(rq);
+        }
+        freeclient(a1);
+        freeclient(a2);
+    }
+
     /* a status-server through radsrv(): answered, and nothing learned on a proxy block or a fleet block */
     {
         struct client *sc[2];
