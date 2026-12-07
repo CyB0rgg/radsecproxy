@@ -367,6 +367,7 @@ void removelockedclient(struct client *client) {
         /* what is in flight to it goes to the next candidate or is answered 502 now */
         reverse_coa_abandon_client(client);
         free_reverse_coa_rqs(client);
+        reverse_coa_client_gone(client);
         list_removedata(conf->clients, client);
         pthread_mutex_destroy(&client->lock);
         pthread_mutex_destroy(&client->reverse_coa_lock);
@@ -1547,7 +1548,7 @@ int radsrv(struct request *rq) {
     }
 
     if (msgauthrequired(from->conf, msg) && msg->authstate != RSP_RADMSG_MSGAUTH_VALID) {
-        debug_limit(DBG_INFO, "radsrv: ignoring request from client %s (%s), missing required message-authenticator", from->conf->name, addr2string(from->addr, tmp, sizeof(tmp)));
+        debug_limit(DBG_INFO, "radsrv: ignoring request from client %s (%s), missing required Message-Authenticator", from->conf->name, addr2string(from->addr, tmp, sizeof(tmp)));
         goto exit;
     }
 
@@ -1718,11 +1719,13 @@ int radsrv(struct request *rq) {
         }
     }
 
-    if (msg->code == RAD_Access_Request || msg->code == RAD_Accounting_Request)
+    if (msg->code == RAD_Access_Request || msg->code == RAD_Accounting_Request) {
         learn_nas_identity(from, msg);
+        learn_reverse_coa_identifiers(from, msg);
+    }
     if (from->conf->add_operator_nas_id && (msg->code == RAD_Access_Request || msg->code == RAD_Accounting_Request) &&
         !add_operator_nas_identifier(from, msg)) {
-        debug(DBG_WARN, "radsrv: adding operator-nas-identifier failed, ignoring request");
+        debug(DBG_WARN, "radsrv: adding Operator-NAS-Identifier failed, ignoring request");
         goto rmclrqexit;
     }
 
@@ -3119,7 +3122,7 @@ static int confapplytls(struct clsrvconf *conf, const char *block, char *default
 
 int confclient_cb(struct gconffile **cf, void *arg, char *block, char *opt, char *val) {
     struct clsrvconf *conf, *existing;
-    char *conftype = NULL, *rewriteinalias = NULL;
+    char *conftype = NULL, *rewriteinalias = NULL, *identifierrouting = NULL;
     long int dupinterval = LONG_MIN, addttl = LONG_MIN, coaport = LONG_MIN;
     uint8_t ipv4only = 0, ipv6only = 0;
     struct list_node *entry;
@@ -3150,6 +3153,7 @@ int confclient_cb(struct gconffile **cf, void *arg, char *block, char *opt, char
             "ServerName", CONF_STR, &conf->servername,
 #endif
             "ReverseCoAOperatorRealm", CONF_MSTR, &conf->reverse_coa_realms,
+            "ReverseCoAIdentifierRouting", CONF_STR, &identifierrouting,
             "NASidentifier", CONF_STR, &conf->nas_identifier,
             "reverseCoATimeout", CONF_LINT, &conf->reverse_coa_timeout,
             "CoAPort", CONF_LINT, &coaport,
@@ -3222,6 +3226,21 @@ int confclient_cb(struct gconffile **cf, void *arg, char *block, char *opt, char
         debugx(1, DBG_ERR, "error in block %s, reverseCoASibling only supported for tls and dtls", block);
     if (conf->reverse_coa_sibling && (conf->nas_identifier || conf->reverse_coa_realms))
         debugx(1, DBG_ERR, "error in block %s, reverseCoASibling cannot be combined with NASidentifier or ReverseCoAOperatorRealm", block);
+
+    if (identifierrouting) {
+        if (!strcasecmp(identifierrouting, "on"))
+            conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_ON;
+        else if (!strcasecmp(identifierrouting, "off"))
+            conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_OFF;
+        else if (!strcasecmp(identifierrouting, "log"))
+            conf->reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_LOG;
+        else
+            debugx(1, DBG_ERR, "error in block %s, value of option ReverseCoAIdentifierRouting is %s, must be on, off or log", block, identifierrouting);
+        if (conf->type == RAD_UDP || conf->nas_identifier || conf->add_operator_nas_id || conf->reverse_coa_sibling || !conf->reverse_coa_realms)
+            debug(DBG_WARN, "warning! ReverseCoAIdentifierRouting in block %s is ignored: client %s is %s, not a proxy of a realm", block, conf->name,
+                  conf->reverse_coa_sibling ? "a sibling" : !conf->reverse_coa_realms ? "without ReverseCoAOperatorRealm" : "a NAS");
+        free(identifierrouting);
+    }
 
     if (conf->reverse_coa_timeout == 0)
         conf->reverse_coa_timeout = 30;
@@ -3721,8 +3740,11 @@ void getmainconfig(const char *configfile) {
     char *log_mac_str = NULL;
     char *log_key_str = NULL;
     char *reverse_coa_token_key_str = NULL;
+    char *reverse_coa_identifiers_str = NULL;
     uint8_t reverse_coa_retry_on_nak = 1;
     uint8_t reverse_coa_retry_on_403 = 0;
+    struct list_node *entry;
+    struct clsrvconf *conf;
     uint8_t *fticks_reporting_str = NULL;
     uint8_t *fticks_mac_str = NULL;
     uint8_t *fticks_key_str = NULL;
@@ -3779,6 +3801,7 @@ void getmainconfig(const char *configfile) {
             "ReverseCoATokenKey", CONF_STR_NOESC, &reverse_coa_token_key_str,
             "ReverseCoARetryOnNak", CONF_BLN, &reverse_coa_retry_on_nak,
             "ReverseCoARetryOn403", CONF_BLN, &reverse_coa_retry_on_403,
+            "ReverseCoAIdentifierRouting", CONF_STR, &reverse_coa_identifiers_str,
             "LogFullUsername", CONF_BLN, &options.logfullusername,
             "LoopPrevention", CONF_BLN, &options.loopprevention,
             "Client", CONF_CBK, confclient_cb, NULL,
@@ -3814,6 +3837,25 @@ void getmainconfig(const char *configfile) {
             debugx(1, DBG_ERR, "error in %s, ReverseCoATokenKey must be at least 16 characters", configfile);
         reverse_coa_settokenkey(reverse_coa_token_key_str);
         free(reverse_coa_token_key_str);
+    }
+    options.reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_ON;
+    if (reverse_coa_identifiers_str != NULL) {
+        if (!strcasecmp(reverse_coa_identifiers_str, "on"))
+            options.reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_ON;
+        else if (!strcasecmp(reverse_coa_identifiers_str, "off"))
+            options.reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_OFF;
+        else if (!strcasecmp(reverse_coa_identifiers_str, "log"))
+            options.reverse_coa_identifiers = RSP_REVERSE_COA_IDENTIFIERS_LOG;
+        else
+            debugx(1, DBG_ERR, "error in %s, value of option ReverseCoAIdentifierRouting is %s, must be on, off or log", configfile, reverse_coa_identifiers_str);
+        free(reverse_coa_identifiers_str);
+    }
+    /* the client blocks were read in the same pass, before or after this option: the
+       default applies to the ones that did not set it only now */
+    for (entry = list_first(clconfs); entry; entry = list_next(entry)) {
+        conf = (struct clsrvconf *)entry->data;
+        if (conf->reverse_coa_identifiers == RSP_REVERSE_COA_IDENTIFIERS_UNSET)
+            conf->reverse_coa_identifiers = options.reverse_coa_identifiers;
     }
     if (log_mac_str != NULL) {
         if (strcasecmp(log_mac_str, "Static") == 0)
@@ -4090,6 +4132,9 @@ int radsecproxy_main(int argc, char **argv) {
         warnpskreuse(list_next(entry), (struct clsrvconf *)entry->data, "server", 0);
         warnsecretlength((struct clsrvconf *)entry->data, "server");
     }
+    /* once the log level is the configured one: advice at info level at a start, as a
+       warning when only pretending */
+    reverse_coa_check_config(clconfs, pretend ? DBG_WARN : DBG_INFO);
 
     if (pretend)
         debugx(0, DBG_ERR, "All OK so far; exiting since only pretending");

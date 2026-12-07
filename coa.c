@@ -136,14 +136,14 @@ struct server *findcoaserver(struct list *realmlist, struct realm **realm, struc
 
     realmstr = extract_operator_realm(msg, realmbuf, sizeof(realmbuf));
     if (!realmstr) {
-        debug(DBG_DBG, "findcoaserver: no operator-name realm in request");
+        debug(DBG_DBG, "findcoaserver: no Operator-Name realm in request");
         return NULL;
     }
 
     snprintf(subjectbuf, sizeof(subjectbuf), "@%s", realmstr);
     *realm = find_coa_realm(realmlist, subjectbuf);
     if (!*realm) {
-        debug(DBG_DBG, "findcoaserver: no realm matches operator-name %s", realmstr);
+        debug(DBG_DBG, "findcoaserver: no realm matches Operator-Name %s", realmstr);
         return NULL;
     }
     debug(DBG_DBG, "findcoaserver: found matching realm: %s", (*realm)->name);
@@ -171,7 +171,7 @@ struct server *findcoaserver(struct list *realmlist, struct realm **realm, struc
         if (list_first(matches)) {
             srvconf = choosesrvconf(matches);
         } else if (realm_names_nas((*realm)->coasrvconfs)) {
-            debug(DBG_INFO, "findcoaserver: no coaServer in realm %s matches the nas", (*realm)->name);
+            debug(DBG_INFO, "findcoaserver: no coaServer in realm %s matches the NAS", (*realm)->name);
             *nasmismatch = 1;
             list_free(matches);
             return NULL;

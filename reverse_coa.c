@@ -56,6 +56,7 @@ struct reverse_coa_plan {
     struct reverse_coa_route *routes[MAX_REVERSE_COA_FAILOVER];
     int n, next;
     uint8_t on_403; /* 403 means not here, try the next: between siblings always, at a hub only with ReverseCoARetryOn403 */
+    char why[768];  /* what decided the order, for the log line of the first send (try_send_to_realm_clients()); 192 KB a connection at the 256 in flight, the plan is otherwise a few pointers */
 };
 
 static int reverse_coa_retry = 1;
@@ -82,6 +83,7 @@ static struct reverse_coa_plan *reverse_coa_plan_new(struct radmsg *msg, struct 
     plan->n = n;
     plan->next = 0;
     plan->on_403 = on_403;
+    plan->why[0] = '\0';
     return plan;
 }
 
@@ -726,7 +728,7 @@ static void warn_token_shared(struct client *from) {
     }
     pthread_mutex_unlock(from->conf->lock);
     if (shared)
-        debug_limit(DBG_WARN, "learn_nas_identity: two connections of client %s from %s and %s name the same nas, a CoA for it goes to the one that spoke last",
+        debug_limit(DBG_WARN, "learn_nas_identity: client %s: connections from %s and %s report the same NAS, CoA uses the most recent",
                     from->conf->name, addr2string(from->addr, a, sizeof(a)), b);
 }
 
@@ -904,6 +906,30 @@ void strip_operator_attrs(struct radmsg *msg) {
     }
 }
 
+/* the originator's Proxy-State is for the proxies on the way back and a nas is to
+   ignore it (rfc 8559 4.3.2); one that refuses it instead (hostapd's DAS answers
+   Error-Cause 401 for attribute 33) gets the request without it. a proxy that leaves
+   it out of the request puts it back on the response (rfc 5176 3.1): the plan keeps
+   the request as received for that, see answer_pending_request() and
+   handle_expired_reverse_coa() */
+static void strip_proxy_state(struct radmsg *msg) {
+    struct list_node *n, *p = NULL;
+    struct tlv *attr;
+
+    n = list_first(msg->attrs);
+    while (n) {
+        attr = (struct tlv *)n->data;
+        if (attr->t == RAD_Attr_Proxy_State) {
+            list_removedata(msg->attrs, attr);
+            freetlv(attr);
+            n = p ? list_next(p) : list_first(msg->attrs);
+        } else {
+            p = n;
+            n = list_next(n);
+        }
+    }
+}
+
 /* a nas on a NASidentifier /regexp/ block is named by what it last sent, the
    NAS-Identifier it uses or the address it reports (learn_nas_identity()); the regexp
    itself names nothing. returns 1 with attr set when something was learned */
@@ -966,8 +992,29 @@ static int add_nas_identification(struct client *to, struct radmsg *msg) {
 
 /* a client with NASidentifier or addOperatorNASIdentifier is the nas, as is any udp
    client; the others are proxies */
+static int reverse_coa_conf_is_nas(struct clsrvconf *conf) {
+    return conf->type == RAD_UDP || conf->nas_identifier != NULL || conf->add_operator_nas_id;
+}
+
 static int reverse_coa_final_hop(struct client *client) {
-    return client->conf->type == RAD_UDP || client->conf->nas_identifier != NULL || client->conf->add_operator_nas_id;
+    return reverse_coa_conf_is_nas(client->conf);
+}
+
+/* the peer as address:port; two connections from one host are two connections */
+static const char *peer_string(struct client *client, char *buf, size_t size) {
+    char a[INET6_ADDRSTRLEN];
+    unsigned port = 0;
+
+    if (!client->addr) {
+        snprintf(buf, size, "-");
+        return buf;
+    }
+    if (client->addr->sa_family == AF_INET)
+        port = ntohs(((struct sockaddr_in *)client->addr)->sin_port);
+    else if (client->addr->sa_family == AF_INET6)
+        port = ntohs(((struct sockaddr_in6 *)client->addr)->sin6_port);
+    snprintf(buf, size, "%s:%u", addr2string(client->addr, a, sizeof(a)), port);
+    return buf;
 }
 
 /* moves the requests whose answer is overdue out of the client's slots into expired, for
@@ -1106,6 +1153,7 @@ static int send_coa_to_client(struct server *from_server, struct request *origin
     int attempts, replybuflen;
     int final_hop = reverse_coa_final_hop(to_client);
     struct clsrvconf *fromconf;
+    char peer[INET6_ADDRSTRLEN + 8];
 
     if (!to_client->reverse_coa_route) {
         debug(DBG_WARN, "send_coa_to_client: client %s not configured for reverse coa", to_client->conf->name);
@@ -1138,6 +1186,7 @@ static int send_coa_to_client(struct server *from_server, struct request *origin
     }
     if (final_hop) {
         strip_operator_attrs(copy);
+        strip_proxy_state(copy);
         if (!add_nas_identification(to_client, copy)) {
             radmsg_free(copy);
             return RAD_Err_Other_Proxy_Processing_Error;
@@ -1220,8 +1269,11 @@ static int send_coa_to_client(struct server *from_server, struct request *origin
     memcpy(rqout->sentauth, rq->replybuf + 4, 16);
     pthread_mutex_unlock(&to_client->reverse_coa_lock);
 
-    debug(DBG_INFO, "send_coa_to_client: forwarding %s (id %d -> %d) to client %s%s",
-          radmsgtype2string(copy->code), msg->id, newid, to_client->conf->name, final_hop ? " (nas)" : "");
+    debug(DBG_INFO, "send_coa_to_client: forwarding %s (id %d -> %d) to client %s (%s)%s%s%s",
+          radmsgtype2string(copy->code), msg->id, newid, to_client->conf->name, peer_string(to_client, peer, sizeof(peer)),
+          final_hop ? " (NAS)" : "", plan && plan->why[0] ? ": " : "", plan && plan->why[0] ? plan->why : "");
+    if (plan)
+        plan->why[0] = '\0'; /* said once, not again for the next candidate */
     if (sendreply(newrqref(rq)) < 1) {
         pthread_mutex_lock(&to_client->reverse_coa_lock);
         rq->plan = NULL; /* stays with the caller, which tries the next candidate */
@@ -1249,6 +1301,29 @@ static int send_to_route(struct server *server, struct request *origin, struct r
     pthread_mutex_unlock(&route->refmutex);
     if (result)
         reverse_coa_route_deref(route);
+    return result;
+}
+
+/* a single candidate gets a plan as well: the plan carries the request as received,
+   which the answer needs for the originator's Proxy-State (rfc 5176 3.1) whichever way
+   the request was routed. takes over the caller's reference to route, as send_to_route()
+   does; the plan belongs to the request once it went out and is freed here otherwise.
+   next is moved past the one route before the send, as the walking loops do, so that
+   send_to_route() releases the reference on failure and reverse_coa_plan_free() does not */
+static int send_one_route(struct server *server, struct request *origin, struct reverse_coa_route *route,
+                          struct radmsg *msg, struct reverse_coa_sent *sent) {
+    struct reverse_coa_plan *plan = reverse_coa_plan_new(msg, &route, 1, 0);
+    int result;
+
+    if (!plan) {
+        reverse_coa_route_deref(route);
+        debug(DBG_ERR, "send_one_route: malloc failed");
+        return RAD_Err_Other_Proxy_Processing_Error;
+    }
+    plan->next = 1;
+    result = send_to_route(server, origin, route, msg, sent, plan);
+    if (result)
+        reverse_coa_plan_free(plan);
     return result;
 }
 
@@ -1361,7 +1436,7 @@ static int send_to_udp_block(struct server *server, struct request *origin, stru
         debug(DBG_ERR, "send_to_udp_block: addclient failed for %s", conf->name);
         return RAD_Err_Other_Proxy_Processing_Error;
     }
-    return send_to_route(server, origin, route, msg, sent, NULL);
+    return send_one_route(server, origin, route, msg, sent);
 }
 
 /* the client block covering the address in NAS-IP-Address or NAS-IPv6-Address, or the
@@ -1417,6 +1492,483 @@ static int client_carries_token(struct client *client, const char *token) {
     return 0;
 }
 
+/* what a proxy connection has carried: the Operator-NAS-Identifier of its Access-Request
+   and Accounting-Request, and the NAS-Identifier, NAS-IP-Address and NAS-IPv6-Address of
+   those, each under the Operator-Name realm of the request. Status-Server packets are
+   answered and not used for routing (rfc 5997 1). a CoA-Request or
+   Disconnect-Request for the realm goes first to the connection that has carried an
+   identifier it carries, see try_send_to_realm_clients(). the octets follow
+   the struct in the same allocation, the realm first. guarded by the connection's
+   reverse coa lock, freed with the connection */
+struct reverse_coa_identifier {
+    time_t seen; /* the last request that carried it */
+    uint8_t kind;
+    uint8_t realmlen;
+    uint8_t len;
+};
+
+#define IDENTIFIER_REALM(e) ((char *)((e) + 1))
+#define IDENTIFIER_VALUE(e) ((uint8_t *)((e) + 1) + (e)->realmlen)
+
+/* operator-nas-identifier before nas-identifier before an address */
+static int identifier_class(uint8_t kind) {
+    if (kind == REVERSE_COA_ID_ONI)
+        return 3;
+    if (kind == REVERSE_COA_ID_NASID)
+        return 2;
+    return 1;
+}
+
+static const char *identifier_kind_name(uint8_t kind) {
+    switch (kind) {
+    case REVERSE_COA_ID_ONI:
+        return "Operator-NAS-Identifier";
+    case REVERSE_COA_ID_NASID:
+        return "NAS-Identifier";
+    case REVERSE_COA_ID_NASIP4:
+        return "NAS-IP-Address";
+    default:
+        return "NAS-IPv6-Address";
+    }
+}
+
+/* a value for a log line: a NAS-Identifier as text with anything unprintable escaped, an
+   Operator-NAS-Identifier as its length and first octets in hex, an address as text */
+static const char *identifier_text(uint8_t kind, const uint8_t *value, uint8_t len, char *buf, size_t size) {
+    size_t n = 0;
+    int i;
+
+    if (kind == REVERSE_COA_ID_NASIP4 || kind == REVERSE_COA_ID_NASIP6)
+        return inet_ntop(kind == REVERSE_COA_ID_NASIP4 ? AF_INET : AF_INET6, value, buf, size) ? buf : "?";
+    if (kind == REVERSE_COA_ID_ONI) {
+        n = snprintf(buf, size, "%d octets ", len);
+        for (i = 0; i < len && i < 8 && n + 3 < size; i++)
+            n += snprintf(buf + n, size - n, "%02x", value[i]);
+        if (i < len && n + 3 < size)
+            snprintf(buf + n, size - n, "..");
+        return buf;
+    }
+    buf[n++] = '"';
+    for (i = 0; i < len && n + 6 < size; i++)
+        if (value[i] >= 0x20 && value[i] < 0x7f && value[i] != '"' && value[i] != '\\')
+            buf[n++] = value[i];
+        else
+            n += snprintf(buf + n, size - n, "\\x%02x", value[i]);
+    buf[n++] = '"';
+    buf[n] = '\0';
+    return buf;
+}
+
+/* a proxy of a realm remembers what it carries: not a nas, not a sibling, and not a block
+   with ReverseCoAIdentifierRouting off */
+static int reverse_coa_learns(struct client *client) {
+    return client->conf->reverse_coa_realms && !reverse_coa_final_hop(client) && !client->conf->reverse_coa_sibling &&
+           client->conf->reverse_coa_identifiers != RSP_REVERSE_COA_IDENTIFIERS_OFF;
+}
+
+/* an address that names nothing outside its own host or link, unspecified, loopback,
+   link-local or multicast: a thousand nases behind a proxy on their loopback all report
+   127.0.0.1 */
+static int identifier_addr_routable(uint8_t kind, const uint8_t *a) {
+    static const uint8_t zero[16] = {0};
+
+    if (kind == REVERSE_COA_ID_NASIP4)
+        return memcmp(a, zero, 4) != 0 && a[0] != 127 && !(a[0] == 169 && a[1] == 254) && a[0] < 224;
+    return memcmp(a, zero, 16) != 0 && !(memcmp(a, zero, 15) == 0 && a[15] == 1) && a[0] != 0xff &&
+           !(a[0] == 0xfe && (a[1] & 0xc0) == 0x80);
+}
+
+/* rfc 8559 3.4: a visited proxy that removes the nas identification puts its realm name
+   in NAS-Identifier instead; that value names every nas of the realm and is no key. the
+   hub sees the realm name only where Operator-Name carries it (namespace 1), where the
+   block names it (a literal ReverseCoAOperatorRealm), or as the Operator-Name value
+   without its namespace octet, which is what an operator identified by a registry name
+   (namespace 4) puts there */
+static int nas_identifier_is_realm_name(struct clsrvconf *conf, const char *realm, const struct tlv *opname, const struct tlv *attr) {
+    int i;
+
+    if (attr->l == strlen(realm) && !strncasecmp((char *)attr->v, realm, attr->l))
+        return 1;
+    if (opname && opname->l > 1 && attr->l == opname->l - 1 && !strncasecmp((char *)attr->v, (char *)opname->v + 1, attr->l))
+        return 1;
+    for (i = 0; conf->reverse_coa_realms && conf->reverse_coa_realms[i]; i++)
+        if (conf->reverse_coa_realms[i][0] != '/' && attr->l == strlen(conf->reverse_coa_realms[i]) &&
+            !strncasecmp((char *)attr->v, conf->reverse_coa_realms[i], attr->l))
+            return 1;
+    return 0;
+}
+
+/* the caller holds the connection's reverse coa lock. realms compare without case, as the
+   realm regexps do: a literal ReverseCoAOperatorRealm is kept as configured, a request's
+   realm as Operator-Name carries it */
+static struct reverse_coa_identifier *find_identifier(struct client *client, const char *realm, size_t realmlen, uint8_t kind, const uint8_t *value, uint8_t len) {
+    struct reverse_coa_identifier *e;
+    int i;
+
+    for (i = 0; i < client->nidentifiers; i++) {
+        e = client->identifiers[i];
+        if (e->kind == kind && e->len == len && e->realmlen == realmlen && !memcmp(IDENTIFIER_VALUE(e), value, len) &&
+            !strncasecmp(IDENTIFIER_REALM(e), realm, realmlen))
+            return e;
+    }
+    return NULL;
+}
+
+/* the connection carried value under realm now: a new entry, or the one it has
+   refreshed. at REVERSE_COA_IDENTIFIERS the oldest entry of the lowest precedence present
+   goes, so a churning address or nas-identifier never costs the operator-nas-identifier
+   of another nas. no i/o under the lock */
+static void remember_identifier(struct client *client, const char *realm, uint8_t kind, const uint8_t *value, uint8_t len) {
+    struct reverse_coa_identifier *e, *victim = NULL, **grown;
+    size_t realmlen = strlen(realm);
+    char peer[INET6_ADDRSTRLEN + 8], text[128];
+    time_t now;
+    long age = 0;
+    int i, slot = 0, max, full = 0;
+    uint8_t victimkind = 0;
+
+    if (!len || !realmlen || realmlen > 253)
+        return;
+    time(&now);
+    pthread_mutex_lock(&client->reverse_coa_lock);
+    e = find_identifier(client, realm, realmlen, kind, value, len);
+    if (e) {
+        e->seen = now;
+        pthread_mutex_unlock(&client->reverse_coa_lock);
+        return;
+    }
+    e = malloc(sizeof(*e) + realmlen + len);
+    if (!e) {
+        pthread_mutex_unlock(&client->reverse_coa_lock);
+        debug_limit(DBG_ERR, "remember_identifier: malloc failed");
+        return;
+    }
+    e->seen = now;
+    e->kind = kind;
+    e->realmlen = (uint8_t)realmlen;
+    e->len = len;
+    memcpy(IDENTIFIER_REALM(e), realm, realmlen);
+    memcpy(IDENTIFIER_VALUE(e), value, len);
+    if (client->nidentifiers < REVERSE_COA_IDENTIFIERS) {
+        if (client->nidentifiers == client->maxidentifiers) {
+            max = client->maxidentifiers ? 2 * client->maxidentifiers : 8;
+            if (max > REVERSE_COA_IDENTIFIERS)
+                max = REVERSE_COA_IDENTIFIERS;
+            grown = realloc(client->identifiers, max * sizeof(*grown));
+            if (!grown) {
+                pthread_mutex_unlock(&client->reverse_coa_lock);
+                free(e);
+                debug_limit(DBG_ERR, "remember_identifier: malloc failed");
+                return;
+            }
+            client->identifiers = grown;
+            client->maxidentifiers = max;
+        }
+        slot = client->nidentifiers++;
+    } else {
+        for (i = 0; i < client->nidentifiers; i++)
+            if (!victim || identifier_class(client->identifiers[i]->kind) < identifier_class(victim->kind) ||
+                (identifier_class(client->identifiers[i]->kind) == identifier_class(victim->kind) && client->identifiers[i]->seen < victim->seen)) {
+                victim = client->identifiers[i];
+                slot = i;
+            }
+        victimkind = victim->kind;
+        age = (long)(now - victim->seen);
+        free(victim);
+        full = client->identifiers_full_warned ? 2 : 1;
+        client->identifiers_full_warned = 1;
+    }
+    client->identifiers[slot] = e;
+    pthread_mutex_unlock(&client->reverse_coa_lock);
+    identifier_text(kind, value, len, text, sizeof(text));
+    if (full == 1)
+        debug(DBG_WARN, "reverse coa: client %s (%s) has %d identifiers, forgetting the oldest %s entry (%ld s old); check whether the peer sends an identifier per session (newest: %s %s)",
+              client->conf->name, peer_string(client, peer, sizeof(peer)), REVERSE_COA_IDENTIFIERS, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
+    else if (full)
+        debug_limit(DBG_NOTICE, "reverse coa: client %s (%s) has %d identifiers, forgetting the oldest %s entry (%ld s old); newest: %s %s",
+                    client->conf->name, peer_string(client, peer, sizeof(peer)), REVERSE_COA_IDENTIFIERS, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
+    debug(DBG_DBG, "remember_identifier: client %s, realm %s: %s %s", client->conf->name, realm, identifier_kind_name(kind), text);
+}
+
+/* the nas identification a request carries, under realm; a v4-mapped NAS-IPv6-Address
+   is the v4 address, as match_nas_identifier() takes it for the client's own */
+static void learn_nas_identification(struct client *from, const char *realm, struct radmsg *msg) {
+    struct tlv *attr;
+    struct in6_addr in6;
+
+    attr = radmsg_gettype(msg, RAD_Attr_NAS_Identifier);
+    if (attr && attr->l && !nas_identifier_is_realm_name(from->conf, realm, radmsg_gettype(msg, RAD_Attr_Operator_Name), attr))
+        remember_identifier(from, realm, REVERSE_COA_ID_NASID, attr->v, attr->l);
+    attr = radmsg_gettype(msg, RAD_Attr_NAS_IP_Address);
+    if (attr && attr->l == 4 && identifier_addr_routable(REVERSE_COA_ID_NASIP4, attr->v))
+        remember_identifier(from, realm, REVERSE_COA_ID_NASIP4, attr->v, 4);
+    attr = radmsg_gettype(msg, RAD_Attr_NAS_IPv6_Address);
+    if (attr && attr->l == 16) {
+        memcpy(&in6, attr->v, 16);
+        if (IN6_IS_ADDR_V4MAPPED(&in6)) {
+            if (identifier_addr_routable(REVERSE_COA_ID_NASIP4, attr->v + 12))
+                remember_identifier(from, realm, REVERSE_COA_ID_NASIP4, attr->v + 12, 4);
+        } else if (identifier_addr_routable(REVERSE_COA_ID_NASIP6, attr->v))
+            remember_identifier(from, realm, REVERSE_COA_ID_NASIP6, attr->v, 16);
+    }
+}
+
+/* an Access-Request or Accounting-Request a proxy connection sends: the identifiers it
+   carries, under the realm of its Operator-Name, when the block is registered for that
+   realm (a connection never holds what it cannot be a route for). the
+   operator-nas-identifier only next to operator-name (rfc 8559 3.4), its first instance
+   (3.4: any further one is an invalid attribute), at most 64 octets (3.4: none longer is
+   created). the values as they are forwarded, after the rewrites */
+void learn_reverse_coa_identifiers(struct client *from, struct radmsg *msg) {
+    char realmbuf[256], peer[INET6_ADDRSTRLEN + 8];
+    char *realm;
+    struct tlv *attr;
+    int warn = 0;
+
+    if (!reverse_coa_learns(from))
+        return;
+    realm = extract_operator_realm(msg, realmbuf, sizeof(realmbuf));
+    if (!realm || !conf_realm_matches(from->conf, realm))
+        return;
+    attr = radmsg_getexttype(msg, RAD_ExtAttr_Operator_NAS_Identifier);
+    if (attr && attr->l > 1) {
+        if (attr->l - 1 <= REVERSE_COA_ONI_MAX)
+            remember_identifier(from, realm, REVERSE_COA_ID_ONI, attr->v + 1, attr->l - 1);
+        else {
+            pthread_mutex_lock(&from->reverse_coa_lock);
+            warn = !from->identifier_toolong_warned;
+            from->identifier_toolong_warned = 1;
+            pthread_mutex_unlock(&from->reverse_coa_lock);
+            if (warn)
+                debug(DBG_WARN, "reverse coa: client %s (%s) sends an Operator-NAS-Identifier of %d octets, over %d, not learned; routing by NAS-Identifier",
+                      from->conf->name, peer_string(from, peer, sizeof(peer)), attr->l - 1, REVERSE_COA_ONI_MAX);
+        }
+    }
+    learn_nas_identification(from, realm, msg);
+}
+
+void free_reverse_coa_identifiers(struct client *client) {
+    int i;
+
+    if (!client->identifiers)
+        return;
+    for (i = 0; i < client->nidentifiers; i++)
+        free(client->identifiers[i]);
+    free(client->identifiers);
+    client->identifiers = NULL;
+    client->nidentifiers = client->maxidentifiers = 0;
+}
+
+/* at teardown: a line for the record, then the entries go with the connection */
+void reverse_coa_client_gone(struct client *client) {
+    char peer[INET6_ADDRSTRLEN + 8];
+
+    if (client->nidentifiers)
+        debug(DBG_INFO, "reverse coa: client %s (%s) gone with %d identifiers", client->conf->name, peer_string(client, peer, sizeof(peer)), client->nidentifiers);
+    free_reverse_coa_identifiers(client);
+}
+
+/* advice on the configuration, at start and under -p: a route a connection that died
+   unnoticed would keep, and a per-connection operator-nas-identifier the originator
+   echoes after the connection is gone */
+void reverse_coa_check_config(struct list *clconfs, uint8_t level) {
+    static int warned_token_key = 0;
+    struct list_node *entry;
+    struct clsrvconf *conf;
+
+    for (entry = list_first(clconfs); entry; entry = list_next(entry)) {
+        conf = (struct clsrvconf *)entry->data;
+        if (conf->reverse_coa_realms && !reverse_coa_conf_is_nas(conf) && !conf->reverse_coa_sibling && !conf->keepalive &&
+            conf->reverse_coa_identifiers != RSP_REVERSE_COA_IDENTIFIERS_OFF)
+            debug(level, "client %s: reverse coa route without tcpKeepalive: a dead connection stays until idleTimeout (default 600 s) and keeps its identifiers, see ReverseCoAIdentifierRouting", conf->name);
+        if (conf->add_operator_nas_id && !reverse_coa_token_key && !warned_token_key)
+            debug(DBG_WARN, "client %s: addOperatorNASIdentifier without ReverseCoATokenKey: the value identifies the connection, not the NAS, and does not survive a reconnect", conf->name);
+    }
+    warned_token_key = 1; /* once, however often the configuration is checked */
+}
+
+int _internal_reverse_coa_identifier_count(struct client *client) {
+    int n;
+
+    pthread_mutex_lock(&client->reverse_coa_lock);
+    n = client->nidentifiers;
+    pthread_mutex_unlock(&client->reverse_coa_lock);
+    return n;
+}
+
+time_t _internal_reverse_coa_identifier_seen(struct client *client, const char *realm, uint8_t kind, const void *value, uint8_t len) {
+    struct reverse_coa_identifier *e;
+    time_t seen = 0;
+
+    pthread_mutex_lock(&client->reverse_coa_lock);
+    e = find_identifier(client, realm, strlen(realm), kind, value, len);
+    if (e)
+        seen = e->seen;
+    pthread_mutex_unlock(&client->reverse_coa_lock);
+    return seen;
+}
+
+int _internal_reverse_coa_identifier_set_seen(struct client *client, const char *realm, uint8_t kind, const void *value, uint8_t len, time_t seen) {
+    struct reverse_coa_identifier *e;
+
+    pthread_mutex_lock(&client->reverse_coa_lock);
+    e = find_identifier(client, realm, strlen(realm), kind, value, len);
+    if (e)
+        e->seen = seen;
+    pthread_mutex_unlock(&client->reverse_coa_lock);
+    return e != NULL;
+}
+
+/* the identifiers a request carries, taken once per dispatch: the first
+   operator-nas-identifier when a connection could have learned it, the nas-identifier,
+   the address (NAS-IP-Address first, a v4-mapped NAS-IPv6-Address as v4). an address
+   the learner does not keep is no key either, so an unroutable NAS-IP-Address does not
+   hide the NAS-IPv6-Address beside it. the keys are for the entries proxy connections
+   learned; a nas block matches as before: a literal NASidentifier block compares both
+   addresses with its peer, a fleet block reads them as reverse_coa_nas_addr() does */
+struct identifier_keys {
+    const uint8_t *oni, *nasid, *addr;
+    uint8_t onilen, nasidlen, addrlen, addrkind;
+    uint8_t onitoolong; /* the length of an operator-nas-identifier over 64 octets, left out */
+    uint8_t addrbuf[16];
+    /* the request's address for the log lines, NAS-IP-Address first whatever its value:
+       what a nas was matched on, and an address that is no key */
+    uint8_t rawlen, rawkind;
+    uint8_t rawbuf[16];
+};
+
+/* an address attribute as the learner reads it, a v4-mapped NAS-IPv6-Address as v4;
+   1 if it is one, routable or not */
+static int identifier_addr(struct tlv *attr, int v6, uint8_t *buf, uint8_t *len, uint8_t *kind) {
+    struct in6_addr in6;
+
+    if (!attr || attr->l != (v6 ? 16 : 4))
+        return 0;
+    if (v6) {
+        memcpy(&in6, attr->v, 16);
+        if (!IN6_IS_ADDR_V4MAPPED(&in6)) {
+            memcpy(buf, attr->v, 16);
+            *len = 16;
+            *kind = REVERSE_COA_ID_NASIP6;
+            return 1;
+        }
+        memcpy(buf, attr->v + 12, 4);
+    } else
+        memcpy(buf, attr->v, 4);
+    *len = 4;
+    *kind = REVERSE_COA_ID_NASIP4;
+    return 1;
+}
+
+static void identifier_keys(struct radmsg *msg, struct identifier_keys *k) {
+    struct tlv *attr;
+
+    memset(k, 0, sizeof(*k));
+    attr = radmsg_getexttype(msg, RAD_ExtAttr_Operator_NAS_Identifier);
+    if (attr && attr->l > 1 && attr->l - 1 <= REVERSE_COA_ONI_MAX) {
+        k->oni = attr->v + 1;
+        k->onilen = attr->l - 1;
+    } else if (attr && attr->l > 1)
+        k->onitoolong = attr->l - 1;
+    attr = radmsg_gettype(msg, RAD_Attr_NAS_Identifier);
+    if (attr && attr->l) {
+        k->nasid = attr->v;
+        k->nasidlen = attr->l;
+    }
+    if (!identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IP_Address), 0, k->rawbuf, &k->rawlen, &k->rawkind))
+        identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IPv6_Address), 1, k->rawbuf, &k->rawlen, &k->rawkind);
+    if ((identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IP_Address), 0, k->addrbuf, &k->addrlen, &k->addrkind) &&
+         identifier_addr_routable(k->addrkind, k->addrbuf)) ||
+        (identifier_addr(radmsg_gettype(msg, RAD_Attr_NAS_IPv6_Address), 1, k->addrbuf, &k->addrlen, &k->addrkind) &&
+         identifier_addr_routable(k->addrkind, k->addrbuf)))
+        k->addr = k->addrbuf;
+    else
+        k->addrlen = k->addrkind = 0;
+}
+
+/* the request's identifiers for a log line, in order of precedence */
+static const char *identifier_keys_text(const struct identifier_keys *k, char *buf, size_t size) {
+    char text[128];
+    size_t n = 0;
+
+    buf[0] = '\0';
+    if (k->oni)
+        n += snprintf(buf + n, size - n, "Operator-NAS-Identifier %s", identifier_text(REVERSE_COA_ID_ONI, k->oni, k->onilen, text, sizeof(text)));
+    else if (k->onitoolong)
+        n += snprintf(buf + n, size - n, "Operator-NAS-Identifier %d octets, over %d, ignored", k->onitoolong, REVERSE_COA_ONI_MAX);
+    if (k->nasid && n < size)
+        n += snprintf(buf + n, size - n, "%sNAS-Identifier %s", n ? ", " : "", identifier_text(REVERSE_COA_ID_NASID, k->nasid, k->nasidlen, text, sizeof(text)));
+    if (k->rawlen && (!k->addr || k->rawkind != k->addrkind || memcmp(k->rawbuf, k->addr, k->rawlen)) && n < size)
+        n += snprintf(buf + n, size - n, "%s%s %s (not a key)", n ? ", " : "", identifier_kind_name(k->rawkind), identifier_text(k->rawkind, k->rawbuf, k->rawlen, text, sizeof(text)));
+    if (k->addr && n < size)
+        n += snprintf(buf + n, size - n, "%s%s %s", n ? ", " : "", identifier_kind_name(k->addrkind), identifier_text(k->addrkind, k->addr, k->addrlen, text, sizeof(text)));
+    if (!n)
+        snprintf(buf, size, "nothing");
+    return buf;
+}
+
+/* the best entry of the connection for the request under realm: its class, 0 for none,
+   and when it was seen. the caller holds the connection's reverse coa lock */
+static int match_identifiers(struct client *client, const char *realm, size_t realmlen, const struct identifier_keys *k, time_t *seen) {
+    struct reverse_coa_identifier *e;
+    int i, best = 0, class, hit;
+
+    *seen = 0;
+    for (i = 0; i < client->nidentifiers; i++) {
+        e = client->identifiers[i];
+        class = identifier_class(e->kind);
+        if (class < best || (class == best && e->seen <= *seen))
+            continue;
+        if (e->realmlen != realmlen || strncasecmp(IDENTIFIER_REALM(e), realm, realmlen))
+            continue;
+        switch (e->kind) {
+        case REVERSE_COA_ID_ONI:
+            hit = k->oni && e->len == k->onilen && !memcmp(IDENTIFIER_VALUE(e), k->oni, e->len);
+            break;
+        case REVERSE_COA_ID_NASID:
+            hit = k->nasid && e->len == k->nasidlen && !memcmp(IDENTIFIER_VALUE(e), k->nasid, e->len);
+            break;
+        default:
+            hit = k->addr && e->kind == k->addrkind && e->len == k->addrlen && !memcmp(IDENTIFIER_VALUE(e), k->addr, e->len);
+            break;
+        }
+        if (hit) {
+            best = class;
+            *seen = e->seen;
+        }
+    }
+    return best;
+}
+
+/* a nas (final hop) the request names: 3 when its NASidentifier is the request's
+   operator-nas-identifier, 2 when named by NAS-Identifier (the block's literal, or what a
+   fleet connection sent), 1 when by address, 0 when the request names another nas or
+   none */
+static int final_hop_class(struct client *client, struct radmsg *msg, const struct identifier_keys *k) {
+    const char *id = client->conf->nas_identifier;
+    const struct tlv *attr;
+    size_t idlen;
+    int learned;
+
+    if (id && !client->conf->nas_identifier_regex) {
+        idlen = strlen(id);
+        /* the raw attribute, as match_nas_identifier() compares it: a literal longer than
+           the 64 octets a learned value may have still names this nas */
+        attr = radmsg_getexttype(msg, RAD_ExtAttr_Operator_NAS_Identifier);
+        if (attr && attr->l == idlen + 1 && !memcmp(attr->v + 1, id, idlen))
+            return 3;
+        if (k->nasid && k->nasidlen == idlen && !memcmp(k->nasid, id, idlen))
+            return 2;
+    } else if (client->conf->nas_identifier_regex) {
+        learned = match_learned_nas(client, msg);
+        if (learned > 0)
+            return k->nasid ? 2 : 1;
+        if (learned < 0)
+            return 0;
+    }
+    return match_nas_identifier(client, msg) ? 1 : 0;
+}
+
 /* the nas named by the token we added on the way out: the connection whose last
    request set that token, see reverse_coa_nastoken(); or a udp block whose name and
    the nas identification in the request give it, the nas address then picks the entry.
@@ -1470,11 +2022,11 @@ static int try_send_to_token_client(struct server *server, struct request *origi
     pthread_mutex_unlock(&realm_reverse_coa_lock);
     if (route) {
         if (matches > 1)
-            debug(DBG_DBG, "try_send_to_token_client: %d connections carry the operator-nas-identifier, %s", matches,
-                  named ? "the nas named in the request is one of them" : "taking the one that sent a request most recently");
+            debug(DBG_DBG, "try_send_to_token_client: Operator-NAS-Identifier matches %d local clients, %s", matches,
+                  named ? "using the NAS named in the request" : "using the most recent");
         else
-            debug(DBG_DBG, "try_send_to_token_client: operator-nas-identifier names a client connection");
-        return send_to_route(server, origin, route, msg, sent, NULL);
+            debug(DBG_DBG, "try_send_to_token_client: Operator-NAS-Identifier matches a local client");
+        return send_one_route(server, origin, route, msg, sent);
     }
 #ifdef RADPROT_UDP
     /* a udp nas has no connection: its block name and the address the request names it
@@ -1485,23 +2037,75 @@ static int try_send_to_token_client(struct server *server, struct request *origi
                 reverse_coa_udptoken(blocktoken, conf->name, msg, NULL) && !strcmp(blocktoken, token))
                 return send_to_udp_block(server, origin, conf, (struct sockaddr *)&addr, msg, sent);
 #endif
-    debug(DBG_INFO, "try_send_to_token_client: no nas carries the operator-nas-identifier");
+    debug(DBG_DBG, "try_send_to_token_client: Operator-NAS-Identifier not issued by this proxy, routing by realm");
     return RAD_Err_Request_Not_Routable;
 }
 
-/* the clients registered for the operator-name realm: the nas named in the request
-   if one of them is it, else a proxy; rfc 8559 3.3 when only nases are registered
-   and none is named. literal realm values are tried before regexps, so a catch-all
-   regexp does not take requests meant for a client registered by name. several
-   proxies are tried in the order they registered, the next when a send fails */
+/* a candidate of the realm: its route, how it matched the request and how recently */
+struct realm_candidate {
+    struct reverse_coa_route *route;
+    int class;
+    time_t seen;
+    int order;
+};
+
+/* before b in the plan: a better class, the same class seen more recently, else the
+   order the routes came in (literal realm values first) */
+static int candidate_before(const struct realm_candidate *a, const struct realm_candidate *b) {
+    return a->class > b->class || (a->class == b->class && (a->seen > b->seen || (a->seen == b->seen && a->order < b->order)));
+}
+
+/* keeps the best MAX_REVERSE_COA_FAILOVER in order. returns the route that dropped out,
+   for the caller to let go of once it holds no refmutex; entry->route itself when it does
+   not make the list */
+static struct reverse_coa_route *insert_candidate(struct realm_candidate *c, int *n, const struct realm_candidate *entry) {
+    struct reverse_coa_route *out = NULL;
+    int i, j;
+
+    for (i = 0; i < *n; i++)
+        if (candidate_before(entry, &c[i]))
+            break;
+    if (i == MAX_REVERSE_COA_FAILOVER)
+        return entry->route;
+    if (*n == MAX_REVERSE_COA_FAILOVER)
+        out = c[*n - 1].route;
+    else
+        (*n)++;
+    for (j = *n - 1; j > i; j--)
+        c[j] = c[j - 1];
+    c[i] = *entry;
+    return out;
+}
+
+/* the clients registered for the operator-name realm, rfc 8559 3.3 when only nases are
+   registered and none is named. a nas the request names is a candidate, a proxy of the
+   realm always is. first the connections that have carried an identifier the request
+   carries, operator-nas-identifier before nas-identifier before an address, the one
+   that carried it most recently first; then the others as they registered, literal
+   realm values before regexps so a catch-all does not take requests meant for a client
+   registered by name. a block with ReverseCoAIdentifierRouting log is scored for the
+   log line and placed as if it had carried nothing. the candidates not tried stay with
+   the request for a 502 or no answer */
 static int try_send_to_realm_clients(struct server *server, struct request *origin, const char *realm,
                                      struct radmsg *msg, struct reverse_coa_sent *sent) {
-    struct reverse_coa_route *nas = NULL, *proxies[MAX_REVERSE_COA_FAILOVER], *route;
+    struct realm_candidate cand[MAX_REVERSE_COA_FAILOVER], entry;
+    struct reverse_coa_route *routes[MAX_REVERSE_COA_FAILOVER], *route, *out, *would = NULL, *seenroutes[64];
     struct reverse_coa_realm *r;
     struct reverse_coa_plan *plan;
     struct list_node *rnode, *node;
-    int nases = 0, nproxies = 0, i, pass, result = RAD_Err_Request_Not_Routable;
+    struct identifier_keys keys;
+    struct client *target;
+    size_t realmlen = strlen(realm);
+    time_t seen = 0, wouldseen = 0, now;
+    char wouldname[96], chosen[96], text[320], peer[INET6_ADDRSTRLEN + 8], age[32];
+    const uint8_t *key = NULL;
+    uint8_t keykind = 0, keylen = 0;
+    int n = 0, nases = 0, connections = 0, scored = 0, order = 0, nseen = 0, pass, i, class = 0, mode, wouldclass = 0, wouldlogged = 0, wouldnas = 0;
+    int carried[4] = {0, 0, 0, 0}; /* connections by the class they matched */
+    int result = RAD_Err_Request_Not_Routable;
 
+    identifier_keys(msg, &keys);
+    wouldname[0] = chosen[0] = '\0';
     pthread_mutex_lock(&realm_reverse_coa_lock);
     for (pass = 0; pass < 2; pass++) {
         for (rnode = list_first(reverse_coa_realm_list); rnode; rnode = list_next(rnode)) {
@@ -1510,53 +2114,134 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
                 continue;
             for (node = list_first(r->routes); node; node = list_next(node)) {
                 route = (struct reverse_coa_route *)node->data;
+                out = NULL;
                 pthread_mutex_lock(&route->refmutex);
-                if (route->target) {
-                    /* refmutex held, so the reference is taken directly */
-                    if (reverse_coa_final_hop(route->target)) {
+                target = route->target;
+                /* once, whatever the number of realm values the block declares: the routes
+                   seen so far, the first 64 of them remembered, the plan after that */
+                for (i = 0; target && i < nseen && seenroutes[i] != route; i++)
+                    ;
+                if (target && i == nseen)
+                    for (i = 0; i < n && cand[i].route != route; i++)
+                        ;
+                else
+                    i = -1;
+                if (target && i == n) {
+                    if (nseen < 64)
+                        seenroutes[nseen++] = route;
+                    connections++;
+                    mode = target->conf->reverse_coa_identifiers;
+                    if (mode != RSP_REVERSE_COA_IDENTIFIERS_OFF)
+                        scored++;
+                    if (reverse_coa_final_hop(target)) {
                         nases++;
-                        if (!nas && match_nas_identifier(route->target, msg)) {
-                            nas = route;
-                            route->refcount++;
-                        }
-                    } else if (nproxies < MAX_REVERSE_COA_FAILOVER) {
-                        /* once, whatever the number of realm values the block declares */
-                        for (i = 0; i < nproxies && proxies[i] != route; i++)
-                            ;
-                        if (i == nproxies) {
-                            proxies[nproxies++] = route;
-                            route->refcount++;
+                        mode = RSP_REVERSE_COA_IDENTIFIERS_ON;
+                        class = final_hop_class(target, msg, &keys);
+                        pthread_mutex_lock(&target->reverse_coa_lock);
+                        seen = target->last_request;
+                        pthread_mutex_unlock(&target->reverse_coa_lock);
+                    } else {
+                        pthread_mutex_lock(&target->reverse_coa_lock);
+                        class = mode == RSP_REVERSE_COA_IDENTIFIERS_OFF ? 0 : match_identifiers(target, realm, realmlen, &keys, &seen);
+                        pthread_mutex_unlock(&target->reverse_coa_lock);
+                    }
+                    if (class) {
+                        carried[class]++;
+                        if (class > wouldclass || (class == wouldclass && seen > wouldseen)) {
+                            would = route;
+                            wouldclass = class;
+                            wouldseen = seen;
+                            wouldlogged = mode == RSP_REVERSE_COA_IDENTIFIERS_LOG;
+                            wouldnas = reverse_coa_final_hop(target);
+                            snprintf(wouldname, sizeof(wouldname), "%s (%s)", target->conf->name, peer_string(target, peer, sizeof(peer)));
                         }
                     }
+                    /* a nas the request does not name answers 403 and is left out */
+                    if (class || !reverse_coa_final_hop(target)) {
+                        entry.route = route;
+                        entry.class = mode == RSP_REVERSE_COA_IDENTIFIERS_LOG ? 0 : class;
+                        entry.seen = mode == RSP_REVERSE_COA_IDENTIFIERS_LOG ? 0 : seen;
+                        entry.order = order;
+                        route->refcount++; /* refmutex held, so the reference is taken directly */
+                        out = insert_candidate(cand, &n, &entry);
+                    }
+                    order++;
                 }
                 pthread_mutex_unlock(&route->refmutex);
+                if (out)
+                    reverse_coa_route_deref(out);
             }
         }
     }
+    /* the first of the plan, for the line of the log mode */
+    if (n && would && would != cand[0].route) {
+        pthread_mutex_lock(&cand[0].route->refmutex);
+        if (cand[0].route->target)
+            snprintf(chosen, sizeof(chosen), "%s (%s)", cand[0].route->target->conf->name, peer_string(cand[0].route->target, peer, sizeof(peer)));
+        pthread_mutex_unlock(&cand[0].route->refmutex);
+    }
     pthread_mutex_unlock(&realm_reverse_coa_lock);
 
-    if (nas) {
-        debug(DBG_DBG, "try_send_to_realm_clients: realm %s, the nas named in the request is registered", realm);
-        result = send_to_route(server, origin, nas, msg, sent, NULL);
-        if (!result) {
-            for (i = 0; i < nproxies; i++)
-                reverse_coa_route_deref(proxies[i]);
-            return 0;
-        }
-    } else if (!nproxies)
-        result = nases ? RAD_Err_NAS_Identification_Mismatch : RAD_Err_Request_Not_Routable;
-    if (!nproxies)
-        return result;
-    /* the proxies in order; the ones not tried stay with the request for a 502 */
-    plan = reverse_coa_plan_new(msg, proxies, nproxies, reverse_coa_retry_403);
+    if (!n)
+        return nases ? RAD_Err_NAS_Identification_Mismatch : RAD_Err_Request_Not_Routable;
+    for (i = 0; i < n; i++)
+        routes[i] = cand[i].route;
+    plan = reverse_coa_plan_new(msg, routes, n, reverse_coa_retry_403);
     if (!plan) {
-        for (i = 0; i < nproxies; i++)
-            reverse_coa_route_deref(proxies[i]);
+        for (i = 0; i < n; i++)
+            reverse_coa_route_deref(routes[i]);
         debug(DBG_ERR, "try_send_to_realm_clients: malloc failed");
-        return result ? RAD_Err_Other_Proxy_Processing_Error : 0;
+        return RAD_Err_Other_Proxy_Processing_Error;
     }
+    /* what decided it, said once with the first send (send_coa_to_client()) */
+    time(&now);
+    if (would) {
+        if (wouldclass == 3) {
+            key = keys.oni;
+            keylen = keys.onilen;
+            keykind = REVERSE_COA_ID_ONI;
+        } else if (wouldclass == 2) {
+            key = keys.nasid;
+            keylen = keys.nasidlen;
+            keykind = REVERSE_COA_ID_NASID;
+        } else if (keys.addr && !wouldnas) {
+            key = keys.addr;
+            keylen = keys.addrlen;
+            keykind = keys.addrkind;
+        } else {
+            /* a nas is matched on the address as it reads it, a key or not */
+            key = keys.rawlen ? keys.rawbuf : NULL;
+            keylen = keys.rawlen;
+            keykind = keys.rawkind;
+        }
+        /* a nas matched by its configured NASidentifier against a value not kept as a key
+           (an operator-nas-identifier over 64 octets) has nothing to print */
+        if (key)
+            identifier_text(keykind, key, keylen, text, sizeof(text));
+        else
+            snprintf(text, sizeof(text), "(the client's NASidentifier)");
+    }
+    /* no age for a nas matched by its configured NASidentifier */
+    if (would && wouldseen)
+        snprintf(age, sizeof(age), " %ld s ago", (long)(now - wouldseen));
+    else
+        age[0] = '\0';
+    if (would && !wouldlogged)
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: route by %s%s %.200s%.32s, %d of %d connections match, %d candidates",
+                 realm, wouldseen ? "" : "configured ", identifier_kind_name(keykind), text, age, carried[wouldclass], connections, n);
+    else if (would) {
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: registration order (log mode) selects client %.96s; identifier routing selects client %.96s by %s %.200s%.32s, %d of %d connections match%s",
+                 realm, chosen[0] ? chosen : "the same", wouldname, identifier_kind_name(keykind), text, age, carried[wouldclass], connections,
+                 chosen[0] ? ", DIFFERS" : "");
+        if (chosen[0])
+            debug(DBG_NOTICE, "try_send_to_realm_clients: %s (id %d) %s", radmsgtype2string(msg->code), msg->id, plan->why);
+    } else if (!scored)
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: identifier routing off, registration order, %d candidates of %d connections", realm, n, connections);
+    else
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: no connection matches %.320s, registration order, %d candidates of %d connections",
+                 realm, identifier_keys_text(&keys, text, sizeof(text)), n, connections);
     while (result && result != RAD_Err_NAS_Identification_Mismatch && plan->next < plan->n) {
-        debug(DBG_DBG, "try_send_to_realm_clients: realm %s, trying a proxy", realm);
+        debug(DBG_DBG, "try_send_to_realm_clients: realm %s, trying candidate %d of %d", realm, plan->next + 1, plan->n);
         result = send_to_route(server, origin, plan->routes[plan->next++], msg, sent, plan);
     }
     if (result)
@@ -1582,8 +2267,8 @@ static int try_send_to_nas_client(struct server *server, struct request *origin,
     pthread_mutex_unlock(&realm_reverse_coa_lock);
     if (!route)
         return RAD_Err_Request_Not_Routable;
-    debug(DBG_DBG, "try_send_to_nas_client: the nas named in the request is a client");
-    return send_to_route(server, origin, route, msg, sent, NULL);
+    debug(DBG_DBG, "try_send_to_nas_client: the NAS named in the request is a client");
+    return send_one_route(server, origin, route, msg, sent);
 }
 
 /* the other proxies of this site (ReverseCoASibling), in the order they connected: a
@@ -1673,7 +2358,7 @@ static int dispatch_reverse_coa(struct server *server, struct request *origin, s
         if (result == RAD_Err_NAS_Identification_Mismatch && !names_a_nas(msg))
             result = RAD_Err_Missing_Attribute;
         if (result)
-            debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) with operator-name realm %s, Error-Cause %d",
+            debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) with Operator-Name realm %s, Error-Cause %d",
                         radmsgtype2string(msg->code), msg->id, realm, result);
         return result;
     }
@@ -1683,7 +2368,7 @@ static int dispatch_reverse_coa(struct server *server, struct request *origin, s
         result = try_send_to_udp_block(server, origin, NULL, msg, sent);
 #endif
     if (result)
-        debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) without operator-name, Error-Cause %d",
+        debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) without Operator-Name, Error-Cause %d",
                     radmsgtype2string(msg->code), msg->id, result);
     return result;
 }
@@ -1742,7 +2427,7 @@ static void handle_reverse_coa_request(struct server *server, uint8_t *buf, int 
     }
     if (msg->authstate != RSP_RADMSG_VALID && msg->authstate != RSP_RADMSG_MSGAUTH_VALID) {
         debug_limit(DBG_WARN, "handle_reverse_coa_request: invalid %s in %s (id %d) from server %s, ignoring",
-                    msg->authstate == RSP_RADMSG_MSGAUTH_INVALID ? "message-authenticator" : "request-authenticator",
+                    msg->authstate == RSP_RADMSG_MSGAUTH_INVALID ? "Message-Authenticator" : "Request Authenticator",
                     radmsgtype2string(msg->code), msg->id, server->conf->name);
         radmsg_free(msg);
         return;
@@ -1839,9 +2524,20 @@ static int answer_pending_request(struct client *from, struct radmsg *msg, struc
             return 1;
         }
     }
-    reverse_coa_plan_free(plan);
-
     reply = radmsg_dup(msg);
+    /* a nas at the final hop answered a request that went down without the originator's
+       Proxy-State (send_coa_to_client); the answer carries the originator's back, rfc
+       5176 3.1. every request sent has a plan with the request as received. the test is
+       on the answer, not on the hop: a proxy below that left the attribute out gets it
+       repaired here too, and a nas that echoed its own keeps it (rfc 8559 4.3.2 wants a
+       nas to ignore it; one that returns it did no harm) */
+    if (reply && plan && plan->msg && !radmsg_gettype(reply, RAD_Attr_Proxy_State) &&
+        radmsg_copy_attrs(reply, plan->msg, RAD_Attr_Proxy_State) < 0) {
+        debug(DBG_ERR, "forward_coa_response: unable to copy the Proxy-State attributes back");
+        radmsg_free(reply);
+        reply = NULL;
+    }
+    reverse_coa_plan_free(plan);
     if (reply) {
         reply->id = origid;
         memcpy(reply->auth, origauth, 16);
@@ -1912,7 +2608,7 @@ static void handle_expired_reverse_coa(struct list *expired) {
     struct reverse_coa_plan *plan;
     struct reverse_coa_sent sent;
     struct server *to_server;
-    struct radmsg *msg, *reply;
+    struct radmsg *msg, *orig, *reply;
     uint8_t origid, origauth[16], *buf = NULL;
     int radlen, retried;
 
@@ -1946,22 +2642,26 @@ static void handle_expired_reverse_coa(struct list *expired) {
             }
         }
         if (!retried) {
-            reverse_coa_plan_free(plan);
-            if (msg) {
+            /* the nak carries the originator's Proxy-State (rfc 5176 3.1): from the request
+               as received, which the plan keeps with the originator's id and authenticator,
+               since what went to a nas had it removed. every request sent has a plan; the
+               stripped copy is the fallback for one that has not */
+            orig = plan && plan->msg ? plan->msg : msg;
+            if (orig == msg && msg) {
                 msg->id = origid;
                 memcpy(msg->auth, origauth, 16);
             }
-            if (to_server && msg) {
+            if (to_server && orig) {
                 debug(DBG_INFO, "handle_expired_reverse_coa: request id %d from server %s not answered, Error-Cause 502", origid, to_server->conf->name);
-                if (send_reverse_coa_nak(to_server, msg, RAD_Err_Request_Not_Routable, &buf, &radlen) && buf) {
+                if (send_reverse_coa_nak(to_server, orig, RAD_Err_Request_Not_Routable, &buf, &radlen) && buf) {
                     cache_coa_dedup_reply(to_server, origid, origauth, buf, radlen);
                     free(buf);
                     buf = NULL;
                 }
-            } else if (origin && msg) {
-                reply = radmsg_init(coa_nak_code(msg->code), origid, origauth);
+            } else if (origin && orig) {
+                reply = radmsg_init(coa_nak_code(orig->code), origid, origauth);
                 if (reply && (!radmsg_add(reply, make_error_cause_tlv(RAD_Err_Request_Not_Routable), 0) ||
-                              radmsg_copy_attrs(reply, msg, RAD_Attr_Proxy_State) < 0 || !ensuremsgauthfront(reply))) {
+                              radmsg_copy_attrs(reply, orig, RAD_Attr_Proxy_State) < 0 || !ensuremsgauthfront(reply))) {
                     radmsg_free(reply);
                     reply = NULL;
                 }
@@ -1981,6 +2681,7 @@ static void handle_expired_reverse_coa(struct list *expired) {
                 }
             } else if (origin)
                 freerq(origin);
+            reverse_coa_plan_free(plan);
         }
         radmsg_free(msg);
     }
