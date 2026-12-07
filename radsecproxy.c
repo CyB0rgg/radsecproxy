@@ -1550,7 +1550,7 @@ int radsrv(struct request *rq) {
     }
 
     if (msgauthrequired(from->conf, msg) && msg->authstate != RSP_RADMSG_MSGAUTH_VALID) {
-        debug_limit(DBG_INFO, "radsrv: ignoring request from client %s (%s), missing required message-authenticator", from->conf->name, addr2string(from->addr, tmp, sizeof(tmp)));
+        debug_limit(DBG_INFO, "radsrv: ignoring request from client %s (%s), missing required Message-Authenticator", from->conf->name, addr2string(from->addr, tmp, sizeof(tmp)));
         goto exit;
     }
 
@@ -1727,7 +1727,7 @@ int radsrv(struct request *rq) {
     }
     if (from->conf->add_operator_nas_id && (msg->code == RAD_Access_Request || msg->code == RAD_Accounting_Request) &&
         !add_operator_nas_identifier(from, msg)) {
-        debug(DBG_WARN, "radsrv: adding operator-nas-identifier failed, ignoring request");
+        debug(DBG_WARN, "radsrv: adding Operator-NAS-Identifier failed, ignoring request");
         goto rmclrqexit;
     }
 

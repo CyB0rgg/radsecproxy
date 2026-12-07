@@ -728,7 +728,7 @@ static void warn_token_shared(struct client *from) {
     }
     pthread_mutex_unlock(from->conf->lock);
     if (shared)
-        debug_limit(DBG_WARN, "learn_nas_identity: two connections of client %s from %s and %s name the same nas, a CoA for it goes to the one that spoke last",
+        debug_limit(DBG_WARN, "learn_nas_identity: client %s: connections from %s and %s report the same NAS, CoA uses the most recent",
                     from->conf->name, addr2string(from->addr, a, sizeof(a)), b);
 }
 
@@ -1271,7 +1271,7 @@ static int send_coa_to_client(struct server *from_server, struct request *origin
 
     debug(DBG_INFO, "send_coa_to_client: forwarding %s (id %d -> %d) to client %s (%s)%s%s%s",
           radmsgtype2string(copy->code), msg->id, newid, to_client->conf->name, peer_string(to_client, peer, sizeof(peer)),
-          final_hop ? " (nas)" : "", plan && plan->why[0] ? ": " : "", plan && plan->why[0] ? plan->why : "");
+          final_hop ? " (NAS)" : "", plan && plan->why[0] ? ": " : "", plan && plan->why[0] ? plan->why : "");
     if (plan)
         plan->why[0] = '\0'; /* said once, not again for the next candidate */
     if (sendreply(newrqref(rq)) < 1) {
@@ -1686,7 +1686,7 @@ static void remember_identifier(struct client *client, const char *realm, uint8_
     else if (full)
         debug_limit(DBG_NOTICE, "reverse coa: client %s (%s) has %d identifiers, forgetting the oldest %s entry (%ld s old); newest: %s %s",
                     client->conf->name, peer_string(client, peer, sizeof(peer)), REVERSE_COA_IDENTIFIERS, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
-    debug(DBG_DBG, "remember_identifier: client %s carried %s %s under realm %s", client->conf->name, identifier_kind_name(kind), text, realm);
+    debug(DBG_DBG, "remember_identifier: client %s, realm %s: %s %s", client->conf->name, realm, identifier_kind_name(kind), text);
 }
 
 /* the nas identification a request carries, under realm; a v4-mapped NAS-IPv6-Address
@@ -1818,9 +1818,9 @@ void reverse_coa_check_config(struct list *clconfs, uint8_t level) {
         conf = (struct clsrvconf *)entry->data;
         if (conf->reverse_coa_realms && !reverse_coa_conf_is_nas(conf) && !conf->reverse_coa_sibling && !conf->keepalive &&
             conf->reverse_coa_identifiers != RSP_REVERSE_COA_IDENTIFIERS_OFF)
-            debug(level, "client %s: a reverse coa route without tcpKeepalive keeps a connection that died unnoticed until idleTimeout (600 s by default), and prefers it for every identifier it carried, see ReverseCoAIdentifierRouting", conf->name);
+            debug(level, "client %s: reverse coa route without tcpKeepalive: a dead connection stays until idleTimeout (default 600 s) and keeps its identifiers, see ReverseCoAIdentifierRouting", conf->name);
         if (conf->add_operator_nas_id && !reverse_coa_token_key && !warned_token_key)
-            debug(DBG_WARN, "client %s: addOperatorNASIdentifier without ReverseCoATokenKey names the connection, not the nas: the value is lost when the connection reconnects and a request echoing it then finds nothing", conf->name);
+            debug(DBG_WARN, "client %s: addOperatorNASIdentifier without ReverseCoATokenKey: the value identifies the connection, not the NAS, and does not survive a reconnect", conf->name);
     }
     warned_token_key = 1; /* once, however often the configuration is checked */
 }
@@ -2041,10 +2041,10 @@ static int try_send_to_token_client(struct server *server, struct request *origi
     pthread_mutex_unlock(&realm_reverse_coa_lock);
     if (route) {
         if (matches > 1)
-            debug(DBG_DBG, "try_send_to_token_client: %d connections carry the operator-nas-identifier, %s", matches,
-                  named ? "the nas named in the request is one of them" : "taking the one that sent a request most recently");
+            debug(DBG_DBG, "try_send_to_token_client: Operator-NAS-Identifier matches %d local clients, %s", matches,
+                  named ? "using the NAS named in the request" : "using the most recent");
         else
-            debug(DBG_DBG, "try_send_to_token_client: operator-nas-identifier names a client connection");
+            debug(DBG_DBG, "try_send_to_token_client: Operator-NAS-Identifier matches a local client");
         return send_one_route(server, origin, route, msg, sent);
     }
 #ifdef RADPROT_UDP
@@ -2056,7 +2056,7 @@ static int try_send_to_token_client(struct server *server, struct request *origi
                 reverse_coa_udptoken(blocktoken, conf->name, msg, NULL) && !strcmp(blocktoken, token))
                 return send_to_udp_block(server, origin, conf, (struct sockaddr *)&addr, msg, sent);
 #endif
-    debug(DBG_INFO, "try_send_to_token_client: no nas carries the operator-nas-identifier");
+    debug(DBG_DBG, "try_send_to_token_client: Operator-NAS-Identifier not issued by this proxy, routing by realm");
     return RAD_Err_Request_Not_Routable;
 }
 
@@ -2234,24 +2234,24 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
         else
             snprintf(text, sizeof(text), "(the client's NASidentifier)");
     }
-    /* a nas named by its configured NASidentifier has no time it carried anything */
+    /* no age for a nas matched by its configured NASidentifier */
     if (would && wouldseen)
         snprintf(age, sizeof(age), " %ld s ago", (long)(now - wouldseen));
     else
         age[0] = '\0';
     if (would && !wouldlogged)
-        snprintf(plan->why, sizeof(plan->why), "realm %.128s: %s %s %.200s%.32s, %d of %d connections of the realm carried it, %d in the plan",
-                 realm, wouldseen ? "carried" : "named by", identifier_kind_name(keykind), text, age, carried[wouldclass], connections, n);
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: route by %s%s %.200s%.32s, %d of %d connections match, %d candidates",
+                 realm, wouldseen ? "" : "configured ", identifier_kind_name(keykind), text, age, carried[wouldclass], connections, n);
     else if (would) {
-        snprintf(plan->why, sizeof(plan->why), "realm %.128s: registration order (log) chose client %.96s; would have chosen client %.96s: carried %s %.200s%.32s, %d of %d connections of the realm carried it%s",
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: registration order (log mode) selects client %.96s; identifier routing selects client %.96s by %s %.200s%.32s, %d of %d connections match%s",
                  realm, chosen[0] ? chosen : "the same", wouldname, identifier_kind_name(keykind), text, age, carried[wouldclass], connections,
                  chosen[0] ? ", DIFFERS" : "");
         if (chosen[0])
             debug(DBG_NOTICE, "try_send_to_realm_clients: %s (id %d) %s", radmsgtype2string(msg->code), msg->id, plan->why);
     } else if (!scored)
-        snprintf(plan->why, sizeof(plan->why), "realm %.128s: identifier routing off, registration order, %d of %d in the plan", realm, n, connections);
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: identifier routing off, registration order, %d candidates of %d connections", realm, n, connections);
     else
-        snprintf(plan->why, sizeof(plan->why), "realm %.128s: no connection carried %.320s, registration order, %d of %d in the plan",
+        snprintf(plan->why, sizeof(plan->why), "realm %.128s: no connection matches %.320s, registration order, %d candidates of %d connections",
                  realm, identifier_keys_text(&keys, text, sizeof(text)), n, connections);
     while (result && result != RAD_Err_NAS_Identification_Mismatch && plan->next < plan->n) {
         debug(DBG_DBG, "try_send_to_realm_clients: realm %s, trying candidate %d of %d", realm, plan->next + 1, plan->n);
@@ -2280,7 +2280,7 @@ static int try_send_to_nas_client(struct server *server, struct request *origin,
     pthread_mutex_unlock(&realm_reverse_coa_lock);
     if (!route)
         return RAD_Err_Request_Not_Routable;
-    debug(DBG_DBG, "try_send_to_nas_client: the nas named in the request is a client");
+    debug(DBG_DBG, "try_send_to_nas_client: the NAS named in the request is a client");
     return send_one_route(server, origin, route, msg, sent);
 }
 
@@ -2371,7 +2371,7 @@ static int dispatch_reverse_coa(struct server *server, struct request *origin, s
         if (result == RAD_Err_NAS_Identification_Mismatch && !names_a_nas(msg))
             result = RAD_Err_Missing_Attribute;
         if (result)
-            debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) with operator-name realm %s, Error-Cause %d",
+            debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) with Operator-Name realm %s, Error-Cause %d",
                         radmsgtype2string(msg->code), msg->id, realm, result);
         return result;
     }
@@ -2381,7 +2381,7 @@ static int dispatch_reverse_coa(struct server *server, struct request *origin, s
         result = try_send_to_udp_block(server, origin, NULL, msg, sent);
 #endif
     if (result)
-        debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) without operator-name, Error-Cause %d",
+        debug_limit(DBG_INFO, "dispatch_reverse_coa: no route for %s (id %d) without Operator-Name, Error-Cause %d",
                     radmsgtype2string(msg->code), msg->id, result);
     return result;
 }
@@ -2440,7 +2440,7 @@ static void handle_reverse_coa_request(struct server *server, uint8_t *buf, int 
     }
     if (msg->authstate != RSP_RADMSG_VALID && msg->authstate != RSP_RADMSG_MSGAUTH_VALID) {
         debug_limit(DBG_WARN, "handle_reverse_coa_request: invalid %s in %s (id %d) from server %s, ignoring",
-                    msg->authstate == RSP_RADMSG_MSGAUTH_INVALID ? "message-authenticator" : "request-authenticator",
+                    msg->authstate == RSP_RADMSG_MSGAUTH_INVALID ? "Message-Authenticator" : "Request Authenticator",
                     radmsgtype2string(msg->code), msg->id, server->conf->name);
         radmsg_free(msg);
         return;
