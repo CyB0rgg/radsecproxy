@@ -25,6 +25,10 @@
 #ReverseCoATokenKey	<key>
 #ReverseCoARetryOnNak	on
 #ReverseCoARetryOn403	off
+# and the default for client blocks that do not set it: route reverse CoA first to the
+# connection that has carried the request's Operator-NAS-Identifier, NAS-Identifier or
+# address (on), only report what that would choose (log), or neither (off)
+#ReverseCoAIdentifierRouting	on
 # Optional LogDestination, else stderr used for logging
 # Logging to file
 #LogDestination		file:///tmp/rp.log
@@ -182,6 +186,10 @@ client radius.example.com {
 #	ReverseCoAOperatorRealm example.com
 #	At a hub, more than the site's proxies use for their sibling links (see the manual)
 #	reverseCoATimeout 45
+#	Route by the identifiers this connection has carried (on, off or log); see the manual
+#	ReverseCoAIdentifierRouting on
+#	with keepalive, so a connection that died unnoticed is not preferred until idleTimeout
+#	tcpKeepalive on
 #	Another proxy of this site: a reverse CoA for a NAS not held here is handed to it, once
 #	reverseCoASibling on
 }

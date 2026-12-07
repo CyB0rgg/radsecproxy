@@ -9,7 +9,8 @@ RFC 8559 routing) in radsecproxy before it is merged upstream.
   [#206](https://github.com/radsecproxy/radsecproxy/pull/206) (CoA proxying by Operator-Name) and
   [#186](https://github.com/radsecproxy/radsecproxy/pull/186) (reverse CoA), plus the
   Operator-Name-only series on top of #186's reverse CoA commit: routing by Operator-Name
-  alone, a value naming the NAS, sibling proxies, the error causes, the hub walking a realm.
+  alone, a value naming the NAS, sibling proxies, the error causes, the hub walking a realm,
+  and the hub ordering that walk by the identifiers each connection has carried.
   The series itself, as offered to the pull-request author, is branch `reverse-coa-series`
   on this fork; this branch carries the same code with the files below on top.
 - `examples/reverse-coa/`: configuration for the two proxy roles and a RouterOS snippet.
@@ -74,6 +75,15 @@ and routes a CoA back down by the same values. See:
   of the home RADIUS server. The NAS block and the originator block in one instance. Tested
   in `docs/testing/mikrotik-routeros-single-proxy.md`.
 - `routeros.rsc`: the RouterOS side, as used in `docs/testing/mikrotik-routeros-hotspot.md`.
+- `ap-proxy-on-box.conf`: the proxy on the access point itself, next to a stock hostapd
+  (OpenWrt, OpenWiFi). hostapd talks UDP to it on the loopback and the last hop of a CoA is
+  an RFC 5176 request to hostapd's own DAS on 127.0.0.1:3799; Proxy-State, which hostapd
+  refuses, is left out on that hop and put back on the answer. Tested in
+  `docs/testing/openwifi-eap105.md`.
+- `hub-identifier-routing.conf`: a hub with many connections for one operator (access points
+  with their own proxy, site edges, NASes speaking RadSec directly), routing each CoA by the
+  identifiers the connections have carried; see "Identifier routing at a hub" below. Tested in
+  `docs/testing/openwifi-eap105.md`.
 
 Replace every `<...>` placeholder. The two `ReverseCoATokenKey` values must be the same.
 A client block with `acceptCoA` gets `DuplicateInterval 255`, the option's maximum: RFC 5176
@@ -92,7 +102,8 @@ A client block is a NAS, not a proxy, when it has `NASidentifier`:
   certificate behind one `host 0.0.0.0/0` block. Each connection is the NAS whose own
   NAS-Identifier (admitted by the regexp) it has sent in its requests, or, when a
   NAS-Identifier is missing on either side, whose NAS-IP-Address it has sent. A
-  connection that has not sent a request yet matches nothing. Two NASes on one
+  connection that has sent no request carrying its NAS identification since it was
+  established matches nothing yet; Status-Server packets are not used for this. Two NASes on one
   certificate and one address that also send the same NAS-Identifier cannot be told
   apart.
 
@@ -108,16 +119,52 @@ CoA carrying either reaches it. A UDP NAS is named by the address it reports.
 When several connections carry the same value, the NAS the
 request names wins, then the connection that sent a request most recently. The proxy keeps no record
 of which connection a session was seen on; a hub with several proxies registered for
-one realm tries them in the order they registered.
+one realm orders them by the identifiers they have carried, below.
+
+## Identifier routing at a hub
+
+A hub with several connections for one Operator-Name realm (`ReverseCoAIdentifierRouting`,
+on by default) remembers, per proxy connection and under the realm, what that connection
+has carried, and sends a CoA-Request or Disconnect-Request to the best match first:
+
+- Learned from the Access-Request and Accounting-Request a proxy connection forwards, as
+  forwarded, after `rewriteIn` and the server's `rewriteOut`: the Operator-NAS-Identifier (first instance, up to 64 octets), the
+  NAS-Identifier (not when it is the realm name a visited proxy puts there), the
+  NAS-IP-Address and NAS-IPv6-Address (not loopback, link-local, unspecified or
+  multicast). Each value carries the time of the last packet that carried it.
+- Precedence: a connection that carried the request's Operator-NAS-Identifier, then its
+  NAS-Identifier, then its address; within one class the most recent carrier first; then
+  the rest of the realm in registration order. The walk to the next candidate after a 502,
+  no answer, or a 403 with `ReverseCoARetryOn403` stays as before; a 503 ends it.
+- Status-Server packets are answered and not used for routing (RFC 5997 section 1).
+- Entries are discarded when the connection closes. A connection is learned again from
+  its first forwarded request, so a CoA that arrives after a reconnection and before that
+  request goes to the realm's proxies in registration order. At most 4096 per connection.
+- NAS blocks (`NASidentifier`, `addOperatorNASIdentifier`, udp) and siblings do not learn;
+  a NAS block is matched by its configuration, and a NAS the request does not name is
+  left out of the candidates.
+- `log`: learn and report which connection would be chosen, route as before; at
+  `LogLevel 4` the line of every request sent gives the connection it went to and why,
+  and a notice ending in `DIFFERS` marks a request the order would change. `off`: neither.
+  Each change is a restart.
+- Set `tcpKeepalive on` on every such block: a connection that died unnoticed is preferred
+  for everything it carried until `idleTimeout` closes it.
+- The originator must wait for the walk: up to 8 candidates at `reverseCoATimeout` each.
+  FreeRADIUS 3.2.11 as originator waits its `coa` `mrd`, 30 seconds by default and at most
+  60, and does not send the request again over a TLS or TCP connection: with
+  `reverseCoATimeout 35`, `mrd 60` covers one silent candidate, the default none.
 
 What the originator (the home RADIUS server) must send: Operator-Name, the echoed
 Operator-NAS-Identifier, and the NAS identification of RFC 5176 section 3
 (NAS-Identifier and NAS-IP-Address as the NAS sent them), all available from the
-accounting.
+accounting. A FreeRADIUS originator sends a CoA down the hub's connection only when that
+connection holds the realm's key: set `control:Originating-Realm-Key` from Operator-Name in
+`accounting` as well as in `post-auth`, or a new connection carries no CoA until somebody
+authenticates over it. See `docs/testing/openwifi-eap105.md`.
 
 ## Feedback
 
 Please report what you tested, with the NAS make and firmware version, the radsecproxy log
-at debug level 3 for the CoA exchange, and the NAS's own log. Issues on this fork are fine;
+at log level 4 for the CoA exchange, and the NAS's own log. Issues on this fork are fine;
 for anything that is a bug in the proposed code itself, the upstream pull requests are the
 right place.

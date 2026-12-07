@@ -9,6 +9,8 @@ unreleased changes
 	- Reach idle udp clients for reverse CoA from their client block
 	- Session binding for reverse CoA routing
 	- Optional fallback of client CoA to the reverse CoA routes (reverseCoAFallback)
+	- Reverse CoA: try first the connection that has carried the request's
+	  Operator-NAS-Identifier, NAS-Identifier or address (ReverseCoAIdentifierRouting)
 
 	Misc:
 	- Prevent TLS connections to self
@@ -20,6 +22,8 @@ unreleased changes
 
 	Bug Fixes:
 	- Fix failing authenticator validation (race condition) closes TLS connection (#208)
+	- Reverse CoA: leave Proxy-State out at the final hop and restore the originator's
+	  on every answer, the proxy's own 502 included
 
 2026-11-13 1.11.5
 	Bug Fixes:

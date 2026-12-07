@@ -1,71 +1,439 @@
-# OpenWiFi access point as the final hop: Edgecore EAP105, 3 December 2026
+# Reverse CoA through a hub to an OpenWiFi access point (Edgecore EAP105)
 
-The operator realm in the configuration and log excerpts below is written as 4EXAMPLE:GB in place of the lab's own value.
+Bench record for this branch. Last run on 7 December 2026 with the builds below. Realm, names
+and addresses are the lab's own: Operator-Name `4IRONWIFI:US`, the access point's NAS-Identifier
+`eap105-ukhq`, the hub at 10.74.0.84, the IDP at 10.74.0.62, the access point at 10.144.0.11.
+Secrets and keys are left out.
 
-Bench record for the Operator-Name-only series. The edge proxy of the reverse CoA path runs
-on the access point itself, next to a stock hostapd, and bridges the request that arrives
-down its own RadSec connection to the NAS's RFC 5176 Dynamic Authorization Server over UDP
-on the loopback. No hostapd change.
+## Path
 
 ```mermaid
 flowchart LR
-    P[phone] -->|EAP| H[hostapd<br/>DAS 127.0.0.1:3799]
-    H -->|UDP 1812/1813| E[radsecproxy on the AP<br/>client hostapd: NASidentifier, CoAPort 3799]
-    E -->|RadSec| HUB[hub<br/>client eap105: ReverseCoAOperatorRealm]
-    HUB -->|RadSec| IDP[FreeRADIUS 3.2.x<br/>coa-originate]
+    P[phone] -->|EAP-TTLS| H[hostapd on the AP<br/>DAS 127.0.0.1:3799]
+    H -->|UDP 1812/1813| A[radsecproxy on the AP<br/>adds Operator-Name and Operator-NAS-Identifier]
+    A -->|RadSec| HUB[hub radsecproxy]
+    E[lab-edge, a proxy] -->|RadSec| HUB
+    G[gl-be10000-01, a NAS] -->|RadSec| HUB
+    HUB -->|RadSec| IDP[FreeRADIUS 3.2.11]
 ```
 
-- Access point: Edgecore EAP105, TIP OpenWiFi v5.2.0-rc2 (OpenWrt 25.12.5), hostapd 2025-03-10
-  (qca-wifi-7 feed), managed by a self-hosted OpenWiFi gateway. The SSID's RADIUS servers are
-  127.0.0.1:1812/1813 and dynamic-authorization is 127.0.0.1:3799, all from the controller's
-  configuration schema; the proxy is this tree built as an OpenWrt package for aarch64_cortex-a53
-  and run by the stock init script from the stock UCI file, the series' keys carried by
-  `Include` files (the init script renders a fixed key list per block).
-- Edge client block for the NAS: `type udp`, `host 127.0.0.1`, `NASidentifier eap105-ukhq`,
-  `CoAPort 3799`, `ReverseCoAOperatorRealm 4EXAMPLE:GB`, `addOperatorNASIdentifier on`. Server
-  block to the hub: `acceptReverseCoA on`, `statusServer on`.
-- Hub: a client block for the AP placed before the site's catch-all block (a more specific host
-  after a 0.0.0.0/0 block with a different tls block is rejected as masked), `NASidentifier`,
-  `ReverseCoAOperatorRealm`, `addOperatorNASIdentifier on`.
-- Originator: FreeRADIUS v3.2.x tip of 19 October with WITH_COA_TUNNEL, a `coa` listener whose
-  recv-coa sets `Proxy-To-Originating-Realm := Operator-Name`; the inbound connection from the hub
-  carries `Originating-Realm-Key` set in post-auth from the Access-Request's Operator-Name.
+Authentication and accounting go from left to right. A CoA-Request or Disconnect-Request goes
+the other way. radclient on the IDP sends it to the `coa-originate` listener, and FreeRADIUS
+sends it down the hub's connection. The hub picks one of its connections for the realm. The
+access point's proxy hands the request to hostapd's Dynamic Authorization Server on the loopback,
+and the answer comes back the same way.
 
-## Run (15:38:44 UTC)
+## Builds
 
-radclient on the IDP's loopback: Disconnect-Request with Calling-Station-Id, NAS-Identifier,
-Operator-Name `4EXAMPLE:GB`, Operator-NAS-Identifier as the hub stamped it on the session
-(the 16-character string, not raw bytes), Event-Timestamp, Message-Authenticator.
+- Access point: Edgecore EAP105, TIP OpenWiFi v5.2.0-rc2 (OpenWrt 25.12.5), managed by a
+  self-hosted OpenWiFi controller. The proxy is this branch built as an OpenWrt package
+  (`radsecproxy-coa`, OpenWrt 25.12 SDK). hostapd is the qca-wifi-7 feed build with the bench's
+  own patches, one of which applies `WISPr-Bandwidth-Max-Down/Up` from a CoA-Request. A stock
+  hostapd DAS accepts a Disconnect-Request and, in a CoA-Request, the Hotspot 2.0
+  Terms-and-Conditions filtering attribute; it refuses other attributes such as the WISPr ones.
+  The reverse CoA path does not depend on the bench patches.
+- Hub: this branch on CentOS Stream 9, `LogLevel 5`, run by systemd in the foreground, so the log
+  is in the journal. System crypto policy `DEFAULT:PQ`.
+- IDP: FreeRADIUS 3.2.11 as released (tag `release_3_2_11`, 6f62142), built with
+  `CFLAGS += -DWITH_COA_TUNNEL` in Make.inc, on CentOS Stream 9 with the system crypto policy
+  `DEFAULT:PQ`.
+- The hub and access point builds log the key exchange group of each TLS connection, so the log
+  shows whether a hop uses a hybrid post-quantum group.
+
+## Configuration
+
+### Access point
+
+The controller renders the proxy configuration from the radius proxy service of the bench's
+ucentral-schema extension into `/etc/config/radsecproxy`, and the init script writes
+`/var/etc/radsecproxy.conf` from it:
 
 ```
-IDP   Proxying request to home server 10.74.0.84 port 41021   (Proxy-State = 0xba35d910)
-hub   handle_reverse_coa_request: received Disconnect-Request (id 96) from server fr-coa
-hub   try_send_to_token_client: operator-nas-identifier names a client connection
-hub   send_coa_to_client: forwarding Disconnect-Request (id 96 -> 0) to client eap105-ukhq (nas)
-AP    hostapd: phy5g-ap1: AP-STA-DISCONNECTED 7e:74:dd:b2:19:42
-AP    hostapd: STA 7e:74:dd:b2:19:42 RADIUS: stopped accounting session A04E29E2EDF495D3
-hub   forward_coa_response: Disconnect-ACK (id 0) from client eap105-ukhq answers request id 96 from server fr-coa
-IDP   Received Disconnect-ACK Id 96 from 10.74.0.84:41021
+ListenUDP "localhost:1812"
+ListenUDP "localhost:1813"
+ReverseCoATokenKey <key>
+tls 'tls0' {
+    CACertificateFile "/tmp/ucentral/~1services~1radius_proxy/ca0"
+    certificateFile "/tmp/ucentral/~1services~1radius_proxy/cert0"
+    certificateKeyFile "/tmp/ucentral/~1services~1radius_proxy/key0"
+}
+rewrite 'operator_name' {
+    addAttribute "126:'4IRONWIFI:US"
+}
+client 'client' {
+    host "localhost"
+    type "udp"
+    secret <secret>
+    rewriteIn "operator_name"
+    NASidentifier "eap105-ukhq"
+    CoAPort "3799"
+    ReverseCoAOperatorRealm "4IRONWIFI:US"
+    addOperatorNASIdentifier on
+}
+server 'server0' {
+    host "10.74.0.84"
+    port "2093"
+    type "tls"
+    secret <secret>
+    tls "tls0"
+    matchCertificateAttribute "CN:/^dlt-lab-idp$/"
+    certificateNameCheck off
+    statusServer on
+    acceptReverseCoA on
+}
+realm '*' {
+    server "server0"
+    accountingServer "server0"
+}
 ```
 
-120 ms from the originator's send to its ACK. The phone re-associated three seconds later
-under a new randomised address, Accounting-Start, session live again.
+- hostapd's RADIUS servers are 127.0.0.1:1812/1813 and its DAS is 127.0.0.1:3799.
+- The proxy adds Operator-Name and its own Operator-NAS-Identifier to every request from hostapd.
+  With `ReverseCoATokenKey` the Operator-NAS-Identifier is derived from the NAS, so it stays the
+  same across reconnections and restarts.
+- A request that comes down the server connection with that Operator-NAS-Identifier, or naming
+  `eap105-ukhq`, goes to hostapd on UDP 3799 with Operator-Name, Operator-NAS-Identifier and
+  Proxy-State removed. Proxy-State is put back on the answer.
 
-## What the bench found
+### Hub
 
-1. **Proxy-State at the final hop.** hostapd's DAS refuses any attribute outside its list and
-   answered the first two attempts with Error-Cause 401 Unsupported-Attribute ("DAS: Unsupported
-   attribute 33"). The MikroTik of the October runs tolerated the attribute, so the series never
-   saw it. The final hop now strips Proxy-State from what it hands a NAS and puts the originator's
-   copy back on the answer (`strip_proxy_state()` in send_coa_to_client(), the restore in
-   answer_pending_request()), as rfc 5176 2.3 asks of a proxy. A `rewriteOut` on the client
-   block does not reach this path and is not the fix.
-2. **Message-Authenticator on the originator's listener.** The 19 October FreeRADIUS tip drops a
-   Disconnect-Request without Message-Authenticator silently at the default log level. Released
-   3.2.11 (25 October commit) does not require it on CoA/Disconnect. Not a finding against the
-   series.
-3. **The realm key binds on Access-Request only.** After an IDP restart no Disconnect is routable
-   ("Proxy-Request-Not-Routable") until a station authenticates again over the hub's new
-   connection; accounting alone does not bind it on that configuration.
-4. **Randomised station addresses.** Android used a new MAC for every association on this
-   network; each Disconnect must take the latest Calling-Station-Id.
+```
+LogLevel        5
+ReverseCoATokenKey <key>
+
+client eap105-ukhq {
+    type tls
+    host 10.144.0.11
+    tls bench-ap
+    secret <secret>
+    CertificateNameCheck off
+    matchCertificateAttribute CN:/^eap105-ukhq$/
+    rewriteIn addrealm9437
+    ReverseCoAOperatorRealm 4IRONWIFI:US
+    reverseCoATimeout 35
+    idleTimeout 180
+    tcpKeepalive on
+}
+
+server fr-coa {
+    type tls
+    host 10.74.0.62
+    port 2083
+    secret <secret>
+    tls frcoa
+    CertificateNameCheck off
+    matchCertificateAttribute CN:/^radius-coa-dev-01$/
+    statusServer on
+    acceptReverseCoA on
+    rewriteOut strip9437
+}
+
+realm /@coa\.lab@realm9437$/ {
+    server fr-coa
+    accountingServer fr-coa
+}
+```
+
+- The access point's block is a proxy of the realm: no `NASidentifier`, no
+  `addOperatorNASIdentifier`. The hub learns the access point's identifiers from its requests.
+- `lab-edge` has a block of the same shape. `gl-be10000-01` is configured as a NAS of the realm
+  (`NASidentifier gl-be10000-01`, `addOperatorNASIdentifier on`), so the hub knows it by its
+  configuration and learns nothing from it. That makes three connections for the realm. A NAS
+  the request does not name is left out of the candidates, which is why the route lines below
+  read `1 of 3 connections match, 2 candidates`.
+- `reverseCoATimeout 35` is longer than the 30 s default of the proxy behind it, so that proxy's
+  own 502 arrives before the hub moves on.
+- `ReverseCoAIdentifierRouting` is at its default, `on`.
+- The `addrealm9437` and `strip9437` rewrites are only the lab's realm routing to the IDP.
+
+### IDP
+
+```
+listen {
+    ipaddr = *
+    port = 2083
+    type = auth+acct+coa
+    proto = tcp
+    virtual_server = coa-hub
+    clients = radsec
+    coa {
+        irt = 3
+        mrt = 16
+        mrc = 5
+        mrd = 100
+    }
+    tls { ... require_client_cert = yes }
+}
+
+server coa-hub {
+    ...
+    accounting {
+        coa_detail
+        if (&Operator-Name) {
+            update control {
+                &Originating-Realm-Key := "%{Operator-Name}"
+            }
+        }
+        ok
+    }
+    post-auth {
+        if (&Operator-Name) {
+            update control {
+                &Originating-Realm-Key := "%{Operator-Name}"
+            }
+        }
+        ...
+    }
+}
+
+listen {
+    type = coa
+    ipaddr = *
+    port = 3799
+    virtual_server = coa-originate
+}
+
+server coa-originate {
+    recv-coa {
+        if (!&Operator-Name) {
+            update reply {
+                &Error-Cause := Missing-Attribute
+            }
+            reject
+        }
+        update control {
+            &Proxy-To-Originating-Realm := &Operator-Name
+        }
+        ok
+    }
+    send-coa {
+        ok
+    }
+}
+```
+
+- FreeRADIUS sends a CoA down a RadSec connection only when that connection holds a key equal to
+  the request's `Proxy-To-Originating-Realm`. A connection gets a key in two ways: FreeRADIUS
+  replies on it to a request that has `control:Originating-Realm-Key` set (tls_listen.c), or it
+  receives a Status-Server carrying `Operator-Name = "+<realm>"` (listen.c,
+  `listener_coa_update`). radsecproxy's Status-Server carries no Operator-Name, so on this bench
+  only the first way applies. The keys are dropped when the connection closes.
+- Set the key in `accounting` as well as in `post-auth`. With `post-auth` only, a new connection
+  from the hub (after a hub or IDP restart, or any reconnection) holds no key until somebody
+  authenticates over it. Until then the IDP answers every CoA for the realm itself and nothing
+  reaches the hub. With the key set in `accounting`, the first Accounting-Request for the realm on
+  the new connection is enough, from any user of the realm.
+- FreeRADIUS 3.2.11 limits `mrd` to 60 and logs `Ignoring "coa_mrd = 100", forcing to
+  "coa_mrd = 60"` at start. It does not send a CoA again over a RadSec connection; it waits `mrd`
+  seconds for the answer. `irt`, `mrt` and `mrc` do not apply here.
+
+## How the hub picks the connection
+
+### What a connection records
+
+A client block that is a proxy of a realm records what each of its connections carries in
+Access-Request and Accounting-Request packets. A proxy of a realm here means
+`ReverseCoAOperatorRealm` set, no `NASidentifier`, no `addOperatorNASIdentifier`, not udp, and
+`ReverseCoAIdentifierRouting` not `off`. The values recorded are the Operator-NAS-Identifier, the
+NAS-Identifier, the NAS-IP-Address and the NAS-IPv6-Address, under the realm of the request's
+Operator-Name, and only for a realm the block is registered for. They are taken as forwarded,
+after `rewriteIn` and the server's `rewriteOut`.
+
+Not recorded: a NAS-Identifier equal to the realm name (RFC 8559 section 3.4); an address that is
+unspecified, loopback, link-local or multicast; an Operator-NAS-Identifier over 64 octets.
+Status-Server packets are answered and not used for routing (RFC 5997 section 1).
+
+Every request that carries a value again updates the time it was last seen on that connection.
+Everything a connection carried is discarded when it closes. A connection keeps at most 4096
+values; past that the oldest address goes first, then the oldest NAS-Identifier, and an
+Operator-NAS-Identifier last.
+
+### Choosing
+
+For a CoA-Request or Disconnect-Request:
+
+1. An Operator-NAS-Identifier this proxy issued itself (`addOperatorNASIdentifier`) sends the
+   request to that NAS.
+2. Otherwise the hub lists up to 8 candidates for the request's realm. Connections that carried
+   an identifier in the request come first: Operator-NAS-Identifier, then NAS-Identifier, then
+   address, and within one class the connection that carried it most recently. In the request,
+   an address that would not be recorded is not used for matching, so an unroutable
+   NAS-IP-Address leaves the NAS-IPv6-Address beside it to decide. The realm's other proxies
+   follow in the order they registered, literal realm values before regexps. A NAS block that the
+   request does not name is left out.
+3. The candidates are tried one after the other. The hub moves to the next one after a 502, or
+   after no answer within `reverseCoATimeout`; `ReverseCoARetryOnNak off` stops both. With
+   `ReverseCoARetryOn403` it also moves on after a 403. Any other answer, a 503 included, is
+   returned to the originator and no further candidate is tried.
+
+After a reconnection a connection matches nothing until its next Access-Request or
+Accounting-Request. A CoA in that gap still goes to the realm's proxies in registration order,
+and reaches the access point once the candidates before it have answered 502 or timed out.
+
+## Log lines
+
+At `LogLevel 5`, as the hub on this bench writes them (journal prefix removed). A CoA-Request
+from the 13:35:37 run:
+
+```
+remember_identifier: client eap105-ukhq, realm 4IRONWIFI:US: Operator-NAS-Identifier 16 octets 6230333039326631..
+remember_identifier: client eap105-ukhq, realm 4IRONWIFI:US: NAS-Identifier "eap105-ukhq"
+handle_reverse_coa_request: received CoA-Request (id 167) from server fr-coa
+try_send_to_token_client: Operator-NAS-Identifier not issued by this proxy, routing by realm
+try_send_to_realm_clients: realm 4IRONWIFI:US, trying candidate 1 of 2
+send_coa_to_client: forwarding CoA-Request (id 167 -> 0) to client eap105-ukhq (10.144.0.11:45651): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 16 octets 6230333039326631.. 22 s ago, 1 of 3 connections match, 2 candidates
+forward_coa_response: CoA-ACK (id 0) from client eap105-ukhq answers request id 167 from server fr-coa
+```
+
+Connections coming up at the hub on the build that logs the group. The hub restarted at
+14:29:56 and all four of its connections, including the one to the IDP, agreed on the same
+group; the access point's reconnection on its own new build at 14:35:09 logged the same:
+
+```
+tlsservernew: TLS connection from 10.144.0.11, client eap105-ukhq, subject CN=eap105-ukhq,O=DLT lab bench, TLSv1.3 with cipher TLS_CHACHA20_POLY1305_SHA256, group X25519MLKEM768 up
+tlsconnect: TLS connection to fr-coa (10.74.0.62 port 2083), subject CN=radius-coa-dev-01,O=DLT lab bench, TLSv1.3 with cipher TLS_AES_256_GCM_SHA384, group X25519MLKEM768 up
+```
+
+The access point's proxy reconnecting, at 13:32:53:
+
+```
+unregister_reverse_coa_client: client eap105-ukhq unregistered from realm 4IRONWIFI:US
+reverse coa: client eap105-ukhq (10.144.0.11:43727) gone with 2 identifiers
+register_reverse_coa_client: client eap105-ukhq registered for realm 4IRONWIFI:US
+```
+
+- `remember_identifier` is logged when a value is first recorded on a connection, not on every
+  update.
+- An Operator-NAS-Identifier is printed as its length and its first 8 octets in hex.
+- When nothing matches, the forwarding line reads `realm R: no connection matches <identifiers>,
+  registration order, <k> candidates of <n> connections`. An address that is not used for
+  matching is shown with `(not a key)`.
+- With `ReverseCoAIdentifierRouting log`, the line says which connection registration order
+  selects and which one identifier routing would select. At log level 3 there is a notice ending
+  in `DIFFERS` when the two differ.
+- When a request moves to the next candidate: `forward_coa_response: request id N tried on the
+  next candidate after Error-Cause C from client X`, or `handle_expired_reverse_coa: request id N
+  tried on the next candidate after no answer`.
+
+## Run of 7 December 2026, final build
+
+All times UTC. Hub, access point and IDP as above, and a phone on the access point's SSID. The
+CoA and Disconnect were sent from the IDP with Calling-Station-Id, NAS-Identifier, Operator-Name
+and the Operator-NAS-Identifier from the IDP's accounting record.
+
+1. Hub restarted on the new build at 13:27:39. `eap105-ukhq`, `gl-be10000-01` and `lab-edge`
+   connected again and registered for `4IRONWIFI:US` at 13:27:41.
+2. Access point package upgraded and its proxy restarted at 13:32:53. The hub logged `client
+   eap105-ukhq (10.144.0.11:43727) gone with 2 identifiers`, registered it again at 13:32:54,
+   and recorded the Operator-NAS-Identifier and NAS-Identifier from the access point's next
+   request at 13:33:22.
+3. The phone authenticated again at 13:34:15: Access-Accept and an Accounting-Request in the same
+   second.
+4. CoA-Request with a bandwidth change at 13:35:37:
+
+   ```
+   hub  handle_reverse_coa_request: received CoA-Request (id 167) from server fr-coa
+   hub  try_send_to_token_client: Operator-NAS-Identifier not issued by this proxy, routing by realm
+   hub  try_send_to_realm_clients: realm 4IRONWIFI:US, trying candidate 1 of 2
+   hub  send_coa_to_client: forwarding CoA-Request (id 167 -> 0) to client eap105-ukhq (10.144.0.11:45651): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 16 octets 6230333039326631.. 22 s ago, 1 of 3 connections match, 2 candidates
+   AP   hostapd: phy5g-ap1: STA aa:9a:c0:30:91:b4 RADIUS: CoA: bandwidth changed to 50000000/50000000 (up/down)
+   hub  forward_coa_response: CoA-ACK (id 0) from client eap105-ukhq answers request id 167 from server fr-coa
+   ```
+
+   The 22 s is the access point's Accounting-Request at 13:35:15.
+5. Disconnect-Request at 13:37:02:
+
+   ```
+   hub  send_coa_to_client: forwarding Disconnect-Request (id 98 -> 1) to client eap105-ukhq (10.144.0.11:45651): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 16 octets 6230333039326631.. 47 s ago, 1 of 3 connections match, 2 candidates
+   AP   hostapd: phy5g-ap1: AP-STA-DISCONNECTED aa:9a:c0:30:91:b4
+   AP   hostapd: phy5g-ap1: STA aa:9a:c0:30:91:b4 RADIUS: stopped accounting session C4759A4E4DAE405C
+   hub  forward_coa_response: Disconnect-ACK (id 1) from client eap105-ukhq answers request id 98 from server fr-coa
+   ```
+
+   The phone associated again at 13:37:05, with the same address, and authenticated with
+   EAP-TTLS.
+6. Hub restarted at 13:37:31. The three connections registered again at 13:37:33. Until 13:38:05
+   the hub's new connection to the IDP carried only Status-Server; at 13:38:05 the access point's
+   Accounting-Request went through and the hub recorded its identifiers.
+7. CoA-Requests at 13:37:50 and 13:40:00, with the IDP setting the key in `post-auth` only. The
+   IDP answered both with a NAK itself; the hub received neither. The first came before any
+   request on the new connection and would have failed either way. The second came after two
+   Accounting-Requests, with no authentication on the connection: that is the gap.
+8. Key set in `accounting` too, IDP restarted at 13:41:36. The hub connected again at 13:41:38,
+   the access point's Accounting-Request at 13:42:05 put the key on the connection, and with no
+   authentication on it:
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 177 -> 0) to client eap105-ukhq (10.144.0.11:34123): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 16 octets 6230333039326631.. 20 s ago, 1 of 3 connections match, 2 candidates
+   AP   hostapd: phy5g-ap1: STA aa:9a:c0:30:91:b4 RADIUS: CoA: bandwidth changed to 50000000/50000000 (up/down)
+   hub  forward_coa_response: CoA-ACK (id 0) from client eap105-ukhq answers request id 177 from server fr-coa
+   ```
+
+## Earlier runs on this bench, 3 and 4 December
+
+These ran on the build before the 7 December changes. That build had different log wording, used
+Status-Server packets for learning, and used an unroutable address in a CoA for matching. At the
+time the hub's `reverseCoATimeout` was 30 s and the access point ran a stock hostapd. The runs have
+not been repeated on the final build.
+
+- Precedence: the access point and the lab edge had both carried the NAS-Identifier, and only the
+  access point the Operator-NAS-Identifier. A request carrying both went to the access point.
+- Recency: both connections had carried the same NAS-Identifier. A request by NAS-Identifier went
+  to the one that carried it last. After the phone authenticated again through the access point,
+  the same request went to the access point.
+- A 503 is final: the NAS behind the lab edge was a responder that answers 503 to every request.
+  A request routed to the lab edge got the 503 back at the originator, and the access point never
+  saw it.
+- Timeout: with the access point's packets dropped at the hub, the request went to the access
+  point first, had no answer for the 30 s timeout, went to the lab edge, which answered 502, and
+  the originator got that NAK after 31 s.
+- Loopback NAS-IP-Address: hostapd sends `NAS-IP-Address 127.0.0.1`, which is not recorded. A
+  request carrying only that went through the candidates: the lab edge answered 502, then the
+  access point's proxy matched the address of its hostapd client and delivered it. The final
+  build does not use that address for matching at all, so it would go the same way.
+- A NAS directly at the hub: an OpenWrt hostapd with RADIUS over TLS and reverse CoA on its own
+  connections, one for authentication and one for accounting, configured at the hub as a NAS
+  block. A Disconnect by its Operator-NAS-Identifier went straight to it. By NAS-Identifier it went
+  to the more recent of its two connections, and with the NAS silenced, to its other connection
+  after `reverseCoATimeout`.
+- Proxy-State: hostapd's DAS refuses Proxy-State (Error-Cause 401, "DAS: Unsupported attribute
+  33"). The last hop strips it from what it hands the NAS and puts the originator's copy back on
+  the answer, ACK or NAK, as RFC 5176 section 3.1 asks of a proxy.
+
+## Findings
+
+1. The IDP must key the connection on accounting as well as on authentication; see the IDP
+   configuration above. The example site shipped in FreeRADIUS 3.2.11
+   (`raddb/sites-available/reverse-coa`) sets the realm key and the `cui:` key in `post-auth` only
+   and the `sid:` key on Accounting-Start only, so it has the same gap.
+2. The originator has to wait for all the candidates the hub may try. FreeRADIUS 3.2.11 waits
+   `mrd` seconds, 30 by default and at most 60, and does not send the request again over the
+   stream. With `reverseCoATimeout 35` that covers one silent candidate, not two.
+3. A NAS with one connection for authentication and one for accounting is two candidates. If it
+   is silent, that costs two timeouts before the hub tries another connection.
+4. A 503 is final. With two NASes using the same NAS-Identifier behind different connections, the
+   request goes to the one seen last, and its 503 goes back to the originator. Give every NAS its
+   own NAS-Identifier.
+5. hostapd running next to its proxy reports a loopback NAS-IP-Address, so addresses are never
+   used for matching there. The hub matches on the Operator-NAS-Identifier and the
+   NAS-Identifier.
+6. Take the Calling-Station-Id from the latest accounting record. Android's randomised address can
+   change between associations; on 3 December it did on every association, on 7 December it did
+   not.
+7. Upgrading the OpenWrt package does not restart the proxy. After `apk add` the old process kept
+   running until `/etc/init.d/radsecproxy restart`.
+8. On CentOS Stream 9 the system crypto policy decides whether OpenSSL offers ML-KEM. With
+   `DEFAULT` the IDP agreed on X25519 with the hub; with `DEFAULT:PQ` on both, every hop agreed on
+   X25519MLKEM768. OpenWrt's OpenSSL 3.5 offers it by default.
+9. The access point's proxy, as the controller renders it, writes nothing to the system log: the
+   rendered configuration sets no `LogLevel` or `LogDestination`, and the init script does not pass
+   the process's output to the log.
+
+## Not yet covered
+
+- Trying further candidates after a 502 or a timeout, on the final build. It ran on the 3 and 4
+  December build only.
+- `ReverseCoAIdentifierRouting log` with real traffic, and the `DIFFERS` notice.
+- The realm-name exclusion (a NAS-Identifier equal to a namespace 1 realm).
+- Many connections for one realm under load. A unit measurement, 50 connections with 4096 values
+  each, gives about 5 ms per request on one laptop core.
