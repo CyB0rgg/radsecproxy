@@ -170,21 +170,20 @@ and the manual page say "realm". In radsecproxy the value of Operator-Name is ma
 realm, and for an OpenRoaming ANP that value is its WBAID.
 
 Where each rule is tested. The unit tests are in `tests/t_reverse_coa.c` and the words in
-quotes are in the test descriptions. The bench column says which run in
-`docs/testing/openwifi-eap105.md` showed it. The runs of 3 and 4 December were on the build
-before the last changes and have not been repeated on the final build.
+quotes are in the test descriptions. The bench column gives the run and step in
+`docs/testing/openwifi-eap105.md`. The runs of 7 and 10 December are on the final build.
 
 | Rule | Unit tests | Bench |
 |------|------------|-------|
-| Route on Operator-Name | "handed by realm", "client request without operator-name 502" | 7 December |
-| Identifiers kept per connection, from Access-Request and Accounting-Request | "an access-request leaves three identifiers", "an accounting-request too", "without operator-name nothing is learned" | 7 December, steps 2, 6 and 8 |
+| Route on Operator-Name | "handed by realm", "client request without operator-name 502" | 7 December; 10 December |
+| Identifiers kept per connection, from Access-Request and Accounting-Request | "an access-request leaves three identifiers", "an accounting-request too", "without operator-name nothing is learned" | 7 December, steps 2, 6 and 8; 10 December, steps 1, 6 and 7 |
 | Kept per value and not per session, gone with the connection, limited in number | "freed with the connection", "then the oldest nas-identifier entry, not the refreshed one", "fifty full sets" | 7 December, step 2, for a closed connection; the limit not run |
-| The connection with the identifier first, the most recent first | "by operator-nas-identifier", "the more recent one first", "the other is more recent now" | 7 December, steps 4, 5 and 8, by Operator-NAS-Identifier; the most recent first on 3 and 4 December |
-| Operator-NAS-Identifier before NAS-Identifier before an address | "operator-nas-identifier before nas-identifier", "nas-identifier before address" | 3 and 4 December |
+| The connection with the identifier first, the most recent first | "by operator-nas-identifier", "the more recent one first", "the other is more recent now" | 10 December, steps 2 and 8 |
+| Operator-NAS-Identifier before NAS-Identifier before an address | "operator-nas-identifier before nas-identifier", "nas-identifier before address" | 10 December, step 7, for the first two; an address not run |
 | A NAS-Identifier that is the realm name is not used | "a nas-identifier equal to the realm is not kept, the rest is" | not run |
-| No match: the choice is the implementation's (here, registration order) | "a thousand misses, each routed in registration order" | 3 and 4 December |
-| 502, 403 or no answer: the next connection | "502 from the first proxy is not relayed", "retry on 403: the first 403 is not relayed", "at expiry the second proxy gets a fresh request, nothing relayed" | 3 and 4 December, 502 and no answer; `two-edge-site.md` for 403 |
-| Unknown Operator-Name, or no connection for it: 502 | "unknown realm 502", "unregistered realm 502", "no candidate left: answered" | not run |
+| No match: the choice is the implementation's (here, registration order) | "a thousand misses, each routed in registration order" | 10 December, steps 4 and 5 |
+| 502, 403 or no answer: the next connection | "502 from the first proxy is not relayed", "retry on 403: the first 403 is not relayed", "at expiry the second proxy gets a fresh request, nothing relayed" | 10 December, step 5 for 502, step 3 for no answer; `two-edge-site.md` for 403 |
+| Unknown Operator-Name, or no connection for it: 502 | "unknown realm 502", "unregistered realm 502", "no candidate left: answered" | 10 December, step 9 for an unknown Operator-Name, step 5 for no candidate left |
 | Status-Server is not used for routing | "status-server: nothing learned, nothing refreshed" | 7 December, step 6 |
 
 Two things go further than the text: an address that is loopback, link-local, unspecified

@@ -369,12 +369,107 @@ and the Operator-NAS-Identifier from the IDP's accounting record.
    hub  forward_coa_response: CoA-ACK (id 0) from client eap105-ukhq answers request id 177 from server fr-coa
    ```
 
+## Run of 10 December 2026, final build, the access point behind the controller
+
+All times UTC. The hub ran this branch built from commit 55c2f05 (binary sha256 faef8c9e657b5318).
+The bench had changed since 7 December: the access point no longer connects to the hub itself. Its
+RADIUS goes through the RADIUS proxy of the OpenWiFi controller, a lab build that adds Operator-Name
+and an Operator-NAS-Identifier of its own, and that proxy holds the connection to the hub (client
+block `owgw-01`, NAS-Identifier `openwifi.wlan.local`). The hub had three connections for the realm:
+`owgw-01`, `lab-edge` and the NAS `gl-be10000-01`. `lab-edge` registered first.
+
+Behind `lab-edge` a test NAS answered every request with Error-Cause 503. An Access-Request sent
+through `lab-edge` with a chosen NAS-Identifier put that identifier on its connection at the hub.
+The requests came from the IDP as before, except the last one.
+
+1. Hub restarted on the build at 10:00:41. The three connections registered by 10:01:03. The phone's
+   Accounting-Request at 10:01:08 gave the hub the Operator-NAS-Identifier and the NAS-Identifier of
+   `owgw-01`.
+2. CoA-Request with the Operator-NAS-Identifier, 10:02:00. CoA-ACK in the same second.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 71 -> 0) to client owgw-01 (10.144.0.210:41352): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 28 octets 70334d464d635279.. 52 s ago, 1 of 3 connections match, 2 candidates
+   hub  forward_coa_response: CoA-ACK (id 0) from client owgw-01 answers request id 71 from server fr-coa
+   ```
+3. No answer, then the next connection, 10:02:10. A CoA-Request with the NAS-Identifier and no
+   Operator-NAS-Identifier went to `owgw-01`. The controller's proxy did not answer it (see the
+   findings). After `reverseCoATimeout` the hub sent a fresh request to `lab-edge`, which answered
+   502, and the originator got that NAK 36 s after it sent the request.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 55 -> 1) to client owgw-01 (10.144.0.210:41352): realm 4IRONWIFI:US: route by NAS-Identifier "openwifi.wlan.local" 2 s ago, 1 of 3 connections match, 2 candidates
+   hub  expire_reverse_coa_rqs: no answer to reverse coa request id 1 from client owgw-01
+   hub  send_coa_to_client: forwarding CoA-Request (id 55 -> 0) to client lab-edge (10.74.0.60:34767)
+   hub  handle_expired_reverse_coa: request id 55 tried on the next candidate after no answer
+   hub  forward_coa_response: CoA-NAK (id 0) from client lab-edge with Error-Cause 502
+   ```
+4. No match, registration order, 10:02:47. A CoA-Request with only `NAS-IP-Address 127.0.0.1` went to
+   `lab-edge`, the first to register. Its test NAS answered 503 and the hub relayed that.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 16 -> 1) to client lab-edge (10.74.0.60:34767): realm 4IRONWIFI:US: no connection matches NAS-IP-Address 127.0.0.1 (not a key), registration order, 2 candidates of 3 connections
+   hub  forward_coa_response: CoA-NAK (id 1) from client lab-edge with Error-Cause 503
+   ```
+5. 502, then the next connection, then no candidate left, 10:02:48. A Disconnect-Request for
+   NAS-Identifier `store-2`, which no connection had sent yet. `lab-edge` answered 502, the hub
+   went on to `owgw-01`, that did not answer, and the hub answered 502 itself.
+
+   ```
+   hub  send_coa_to_client: forwarding Disconnect-Request (id 204 -> 2) to client lab-edge (10.74.0.60:34767): realm 4IRONWIFI:US: no connection matches NAS-Identifier "store-2", registration order, 2 candidates of 3 connections
+   hub  forward_coa_response: Disconnect-NAK (id 2) from client lab-edge with Error-Cause 502
+   hub  forward_coa_response: request id 204 tried on the next candidate after Error-Cause 502 from client lab-edge
+   hub  handle_expired_reverse_coa: request id 204 from server fr-coa not answered, Error-Cause 502
+   hub  send_reverse_coa_nak: sending Disconnect-NAK (id 204) with Error-Cause 502 to server fr-coa
+   ```
+6. A 503 is final, 10:04:28. After an Access-Request through `lab-edge` as `store-2` (10:04:11), the
+   same Disconnect-Request went to `lab-edge` by NAS-Identifier. Its NAS answered 503, the hub relayed
+   it and `owgw-01` never saw the request.
+
+   ```
+   hub  remember_identifier: client lab-edge, realm 4IRONWIFI:US: NAS-Identifier "store-2"
+   hub  send_coa_to_client: forwarding Disconnect-Request (id 241 -> 3) to client lab-edge (10.74.0.60:34767): realm 4IRONWIFI:US: route by NAS-Identifier "store-2" 17 s ago, 1 of 3 connections match, 2 candidates
+   hub  forward_coa_response: Disconnect-NAK (id 3) from client lab-edge with Error-Cause 503
+   ```
+7. Precedence, 10:04:32. An Access-Request through `lab-edge` as `openwifi.wlan.local` at 10:04:29
+   put that NAS-Identifier on both connections, `lab-edge` the more recent. Only `owgw-01` had the
+   Operator-NAS-Identifier. A CoA-Request with both went to `owgw-01`. CoA-ACK.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 171 -> 3) to client owgw-01 (10.144.0.210:41352): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 28 octets 70334d464d635279.. 24 s ago, 1 of 3 connections match, 2 candidates
+   ```
+8. The most recent first, 10:04:35 and 10:06:41. A CoA-Request with the NAS-Identifier alone went to
+   `lab-edge`, which had sent it 3 s before. After the phone's Accounting-Request through `owgw-01` at
+   10:06:08 the same request went to `owgw-01`.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 222 -> 4) to client lab-edge (10.74.0.60:34767): realm 4IRONWIFI:US: route by NAS-Identifier "openwifi.wlan.local" 3 s ago, 2 of 3 connections match, 2 candidates
+   hub  send_coa_to_client: forwarding CoA-Request (id 14 -> 5) to client owgw-01 (10.144.0.210:41352): realm 4IRONWIFI:US: route by NAS-Identifier "openwifi.wlan.local" 33 s ago, 2 of 3 connections match, 2 candidates
+   ```
+9. Unknown Operator-Name, 10:05:25. A Disconnect-Request with `Operator-Name 4NOSUCHOPERATOR:GB`, sent
+   with radclient to the hub's own UDP listener, because the IDP does not send a request for a realm
+   it has no connection for.
+
+   ```
+   hub  findcoaserver: no realm matches Operator-Name 4NOSUCHOPERATOR:GB
+   hub  dispatch_reverse_coa: no route for Disconnect-Request (id 207) with Operator-Name realm 4NOSUCHOPERATOR:GB, Error-Cause 502
+   ```
+
+Findings of this run:
+
+- The controller's proxy in this lab build answers nothing to a request without the
+  Operator-NAS-Identifier it issued. Each such request cost the hub the full `reverseCoATimeout`
+  (steps 3, 5 and 8). That is a gap of the lab build and not of this branch; a proxy that cannot
+  place a request should answer 502.
+- The connection from the controller's proxy logged `group x448`. Its TLS library is OpenSSL 3.0,
+  which has no ML-KEM. The other connections at the hub logged `group X25519MLKEM768`.
+
 ## Earlier runs on this bench, 3 and 4 December
 
 These ran on the build before the 7 December changes. That build had different log wording, used
 Status-Server packets for learning, and used an unroutable address in a CoA for matching. At the
-time the hub's `reverseCoATimeout` was 30 s and the access point ran a stock hostapd. The runs have
-not been repeated on the final build.
+time the hub's `reverseCoATimeout` was 30 s and the access point ran a stock hostapd. Precedence,
+the most recent first, the 503, the timeout and the 502 were run again on the final build on
+10 December, above. The NAS directly at the hub and the Proxy-State case were not.
 
 - Precedence: the access point and the lab edge had both carried the NAS-Identifier, and only the
   access point the Operator-NAS-Identifier. A request carrying both went to the access point.
@@ -431,8 +526,7 @@ not been repeated on the final build.
 
 ## Not yet covered
 
-- Trying further candidates after a 502 or a timeout, on the final build. It ran on the 3 and 4
-  December build only.
+- The limit of 4096 identifiers per connection, on the bench. Unit tests only.
 - `ReverseCoAIdentifierRouting log` with real traffic, and the `DIFFERS` notice.
 - The realm-name exclusion (a NAS-Identifier equal to a namespace 1 realm).
 - Many connections for one realm under load. A unit measurement, 50 connections with 4096 values
