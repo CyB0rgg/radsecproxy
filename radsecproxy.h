@@ -39,7 +39,7 @@
 #define REVERSE_COA_TOKEN_NASADDR 1 /* from its NAS-IP-Address or NAS-IPv6-Address */
 #define REVERSE_COA_TOKEN_PEER 2    /* from the address its requests come from */
 #define REVERSE_COA_TOKEN_KINDS 3
-#define REVERSE_COA_IDENTIFIERS 4096        /* identifiers a proxy connection remembers for routing, see reverse_coa.c */
+#define REVERSE_COA_IDENTIFIERS 4096        /* identifiers a proxy connection remembers for routing, see ReverseCoAMaxIdentifiers */
 #define RSP_REVERSE_COA_IDENTIFIERS_UNSET 0 /* ReverseCoAIdentifierRouting: the basic option's value applies */
 #define RSP_REVERSE_COA_IDENTIFIERS_ON 1
 #define RSP_REVERSE_COA_IDENTIFIERS_OFF 2
@@ -221,6 +221,8 @@ struct clsrvconf {
     char *nas_identifier;
     regex_t *nas_identifier_regex; /* NASidentifier given as /regexp/: every connection on the block is a nas */
     long reverse_coa_timeout;
+    /* ReverseCoAMaxIdentifiers, REVERSE_COA_IDENTIFIERS where 0 */
+    long reverse_coa_max_identifiers;
     uint16_t coaport; /* reverse coa destination port for udp clients, default 3799 */
     uint8_t accept_coa;
     uint8_t add_operator_nas_id;

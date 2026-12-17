@@ -1530,6 +1530,20 @@ int main(int argc, char *argv[]) {
             freeclient(big);
         }
 
+        /* ReverseCoAMaxIdentifiers on the block */
+        {
+            struct client *few = newclienttype(RAD_TLS, "few", NULL, literalrealm, "192.0.2.76");
+
+            few->conf->reverse_coa_max_identifiers = 100;
+            for (i = 0; i < 150; i++) {
+                snprintf(label, sizeof(label), "f%03d", i);
+                carry(few, "1example.com", label, NULL, NULL);
+            }
+            test_eq(100, remembered(few), "the limit of the block");
+            test_ok(seen_of(few, "example.com", REVERSE_COA_ID_NASID, "f149") != 0, "the newest is there");
+            freeclient(few);
+        }
+
         free_reverse_coa_identifiers(p1);
         test_ok(!p1->identifiers && !remembered(p1), "freed with the connection");
         freeclient(wide);
@@ -1710,22 +1724,52 @@ int main(int argc, char *argv[]) {
         test_ok(rq && !queued(p2), "nothing remembers it: the order they registered");
         answered(rq);
 
-        /* a regexp-registered proxy that carried the identifier beats a literal one that did not */
+        /* literal realms before regexps, also when the regexp one has sent the identifiers
+           of the nas; between two regexps the identifier decides */
         {
             static char *catchall[] = {"/\\.biz$/", NULL}, *named[] = {"example.biz", NULL};
             struct client *w = newclienttype(RAD_TLS, "w", NULL, catchall, "192.0.2.51");
             struct client *e = newclienttype(RAD_TLS, "e", NULL, named, "192.0.2.52");
+            struct client *w2 = newclienttype(RAD_TLS, "w2", NULL, catchall, "192.0.2.53");
+            struct client *e2 = newclienttype(RAD_TLS, "e2", NULL, named, "192.0.2.54");
+            struct radmsg *nak;
 
-            carry(w, "1example.biz", "store-40", NULL, NULL);
-            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 97, "1example.biz", "store-40", NULL, 0, NULL)), "regexp carried it");
-            rq = queued(w);
-            test_ok(rq && !queued(e), "the identifier counts above the kind of registration");
-            answered(rq);
-            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 98, "1example.biz", "store-41", NULL, 0, NULL)), "nothing carried it");
+            carry(w, "1example.biz", "store-40", "oni-40", NULL);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 97, "1example.biz", "store-40", "oni-40", 6, NULL)), "only the regexp one has sent it");
             rq = queued(e);
-            test_ok(rq && !queued(w), "literal before regexp as before");
+            test_ok(rq && !queued(w) && !queued(w2) && !queued(e2), "the literal one first, as it registered");
+            /* a 502 from it, then the other literal one, then the catch-all that carried it */
+            nak = radmsg_init(RAD_CoA_NAK, rq ? rq->newid : 0, NULL);
+            radmsg_add(nak, maketlvlongint(RAD_Attr_Error_Cause, RAD_Err_Request_Not_Routable), 0);
+            forward_coa_response(e, nak);
+            radmsg_free(nak);
+            freerq(rq);
+            rq = queued(e2);
+            test_ok(rq && !queued(w) && !queued(w2), "after a 502 the other literal one");
+            nak = radmsg_init(RAD_CoA_NAK, rq ? rq->newid : 0, NULL);
+            radmsg_add(nak, maketlvlongint(RAD_Attr_Error_Cause, RAD_Err_Request_Not_Routable), 0);
+            forward_coa_response(e2, nak);
+            radmsg_free(nak);
+            freerq(rq);
+            rq = queued(w);
+            test_ok(rq && !queued(w2), "then the regexp one that has sent it");
             answered(rq);
+
+            carry(e2, "1example.biz", "store-40", NULL, NULL);
+            carry(w, "1example.biz", "store-40", NULL, NULL);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 98, "1example.biz", "store-40", "oni-40", 6, NULL)), "a literal and a regexp one have sent it");
+            rq = queued(e2);
+            test_ok(rq && !queued(e) && !queued(w), "the literal one, also with the lower identifier");
+            answered(rq);
+
             freeclient(e);
+            freeclient(e2);
+            carry(w2, "1example.biz", "store-41", NULL, NULL);
+            test_eq(0, dispatch(server, carried(RAD_CoA_Request, 99, "1example.biz", "store-41", NULL, 0, NULL)), "two regexp ones");
+            rq = queued(w2);
+            test_ok(rq && !queued(w), "the one that has sent it");
+            answered(rq);
+            freeclient(w2);
             freeclient(w);
         }
 

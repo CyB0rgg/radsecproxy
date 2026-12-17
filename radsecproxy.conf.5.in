@@ -701,7 +701,11 @@ routing (RFC 5997 section 1). A CoA-Request or Disconnect-Request for the
 realm then goes first to a connection that has carried an identifier the request
 carries, Operator-NAS-Identifier before NAS-Identifier before an address, the connection
 that carried it most recently first, then to the other proxies of the realm in the order
-they registered; the plan of 8 candidates holds the matched connections first. A
+they registered. Clients with a literal \fBReverseCoAOperatorRealm\fR are always tried
+before the ones with a regexp. Otherwise a client on a catch-all block could get the
+requests for the NAS of somebody else, by sending one Access-Request with the same
+Operator-Name and NAS-Identifier. This does not help between two clients that both match
+by regexp, so use a literal realm where it matters. Up to 8 clients are tried. A
 NAS-Identifier equal to the Operator-Name realm, to the Operator-Name value without its
 namespace octet, or to a literal \fBReverseCoAOperatorRealm\fR of the block is not an
 identifier: RFC 8559 section 3.4 has a visited proxy that removes the NAS identification
@@ -719,7 +723,7 @@ a fleet reads NAS-IP-Address first. Values are as forwarded, after
 \fBrewriteIn\fR and the server's \fBrewriteOut\fR. Entries are discarded when the
 connection closes, and with the process: a change of this option takes effect at the
 next start, after which each connection is learned again from its first requests. A
-connection keeps at most 4096, the oldest address entries dropped first, then
+connection keeps at most \fBReverseCoAMaxIdentifiers\fR, the oldest address entries dropped first, then
 the oldest NAS-Identifier entries, an Operator-NAS-Identifier entry last, with a warning
 the first time on each connection. Two connections that carried the same identifier:
 the request goes to the one that carried it last, and a 503 from it ends the walk; give
@@ -740,6 +744,17 @@ depart from the ordering above. Only for a client that is a proxy of a realm: wi
 effect, and warned about, on a NAS (\fBNASidentifier\fR, \fBaddOperatorNASIdentifier\fR,
 udp) or a sibling. Unset, the value of the basic option of the same name applies
 (default \fBon\fR).
+.RE
+
+.BI "ReverseCoAMaxIdentifiers " number
+.RS
+How many identifiers a connection of this block keeps for
+\fBReverseCoAIdentifierRouting\fR (default 4096, range 64-16384). A NAS takes one for its
+NAS-Identifier, one for its address if that is routable, and one or more for its
+Operator-NAS-Identifier, so the default is enough for 1000 to 2000 NASes behind one
+connection. When a NAS has no entry any more, its requests are tried on the proxies of
+the realm in the order they registered. The list is searched for every Access-Request
+and Accounting-Request, so a higher number costs more time.
 .RE
 
 .BI "NASidentifier " identifier
@@ -1206,15 +1221,15 @@ Access-Request. When several connections carry the same Operator-NAS-Identifier 
 fleet on one certificate behind one address, or a NAS with separate connections for
 authentication and accounting) the one the request names by NAS-Identifier or address
 gets it, else the one that sent a request most recently. Among the clients of a realm,
-NASes the request names and proxies of the realm alike, the connections that have
-carried an identifier the request carries go first, one that carried its
+NASes the request names and proxies of the realm, the ones with a literal realm are
+tried before the ones with a regexp, so a catch-all regexp does not take requests meant
+for a client registered by name. In each group the connections
+that have carried an identifier the request carries go first, one that carried its
 Operator-NAS-Identifier before one that carried its NAS-Identifier before one that
 carried its address, the connection that carried it most recently first
 (\fBReverseCoAIdentifierRouting\fR, learned from the Access-Request and
 Accounting-Request packets of each proxy connection; a NAS is known by its block or by
-what its own requests said); the rest follow in the order they
-registered, literal realm values before regexps, so a catch-all regexp does not take
-requests meant for a client registered by name. The proxy keeps no record of which
+what its own requests said); the rest follow in the order they registered. The proxy keeps no record of which
 connection a session was seen on (RFC 8559 section 2.1); it records which connection has
 carried which identifier, a NAS, not a session. A request for a NAS not found here, or for a realm
 not served here, is then handed to a sibling proxy of the site (\fBReverseCoASibling\fR),

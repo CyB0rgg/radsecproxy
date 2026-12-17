@@ -186,9 +186,12 @@ quotes are in the test descriptions. The bench column gives the run and step in
 | Unknown Operator-Name, or no connection for it: 502 | "unknown realm 502", "unregistered realm 502", "no candidate left: answered" | 10 December, step 9 for an unknown Operator-Name, step 5 for no candidate left |
 | Status-Server is not used for routing | "status-server: nothing learned, nothing refreshed" | 7 December, step 6 |
 
-Two things go further than the text: an address that is loopback, link-local, unspecified
-or multicast is not kept ("loopback, unspecified, link-local and multicast v4 not kept"),
-and a 403 moves the request on only with `ReverseCoARetryOn403`.
+Three things go further than the text. An address that is loopback, link-local, unspecified
+or multicast is not kept ("loopback, unspecified, link-local and multicast v4 not kept").
+A 403 moves the request on only with `ReverseCoARetryOn403`. And a client with a literal
+`ReverseCoAOperatorRealm` is always tried before one with a regexp, so that a client on a
+catch-all block can't get the requests for the NAS of somebody else ("the literal one
+first, as it registered").
 
 What the text asks of the IDP (Operator-Name in every CoA, the Operator-NAS-Identifier
 sent back as received, the NAS identification from accounting when there is none) is the

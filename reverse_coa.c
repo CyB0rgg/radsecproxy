@@ -1615,7 +1615,7 @@ static struct reverse_coa_identifier *find_identifier(struct client *client, con
 }
 
 /* the connection carried value under realm now: a new entry, or the one it has
-   refreshed. at REVERSE_COA_IDENTIFIERS the oldest entry of the lowest precedence present
+   refreshed. at ReverseCoAMaxIdentifiers the oldest entry of the lowest precedence present
    goes, so a churning address or nas-identifier never costs the operator-nas-identifier
    of another nas. no i/o under the lock */
 static void remember_identifier(struct client *client, const char *realm, uint8_t kind, const uint8_t *value, uint8_t len) {
@@ -1624,7 +1624,7 @@ static void remember_identifier(struct client *client, const char *realm, uint8_
     char peer[INET6_ADDRSTRLEN + 8], text[128];
     time_t now;
     long age = 0;
-    int i, slot = 0, max, full = 0;
+    int i, slot = 0, max, full = 0, limit = client->conf->reverse_coa_max_identifiers ? (int)client->conf->reverse_coa_max_identifiers : REVERSE_COA_IDENTIFIERS;
     uint8_t victimkind = 0;
 
     if (!len || !realmlen || realmlen > 253)
@@ -1649,11 +1649,11 @@ static void remember_identifier(struct client *client, const char *realm, uint8_
     e->len = len;
     memcpy(IDENTIFIER_REALM(e), realm, realmlen);
     memcpy(IDENTIFIER_VALUE(e), value, len);
-    if (client->nidentifiers < REVERSE_COA_IDENTIFIERS) {
+    if (client->nidentifiers < limit) {
         if (client->nidentifiers == client->maxidentifiers) {
             max = client->maxidentifiers ? 2 * client->maxidentifiers : 8;
-            if (max > REVERSE_COA_IDENTIFIERS)
-                max = REVERSE_COA_IDENTIFIERS;
+            if (max > limit)
+                max = limit;
             grown = realloc(client->identifiers, max * sizeof(*grown));
             if (!grown) {
                 pthread_mutex_unlock(&client->reverse_coa_lock);
@@ -1683,10 +1683,10 @@ static void remember_identifier(struct client *client, const char *realm, uint8_
     identifier_text(kind, value, len, text, sizeof(text));
     if (full == 1)
         debug(DBG_WARN, "reverse coa: client %s (%s) has %d identifiers, forgetting the oldest %s entry (%ld s old); check whether the peer sends an identifier per session (newest: %s %s)",
-              client->conf->name, peer_string(client, peer, sizeof(peer)), REVERSE_COA_IDENTIFIERS, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
+              client->conf->name, peer_string(client, peer, sizeof(peer)), limit, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
     else if (full)
         debug_limit(DBG_NOTICE, "reverse coa: client %s (%s) has %d identifiers, forgetting the oldest %s entry (%ld s old); newest: %s %s",
-                    client->conf->name, peer_string(client, peer, sizeof(peer)), REVERSE_COA_IDENTIFIERS, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
+                    client->conf->name, peer_string(client, peer, sizeof(peer)), limit, identifier_kind_name(victimkind), age, identifier_kind_name(kind), text);
     debug(DBG_DBG, "remember_identifier: client %s, realm %s: %s %s", client->conf->name, realm, identifier_kind_name(kind), text);
 }
 
@@ -2041,17 +2041,21 @@ static int try_send_to_token_client(struct server *server, struct request *origi
     return RAD_Err_Request_Not_Routable;
 }
 
-/* a candidate of the realm: its route, how it matched the request and how recently */
+/* a candidate of the realm: its route, if its realm is a regexp, how it matched the
+   request and how recently */
 struct realm_candidate {
     struct reverse_coa_route *route;
+    int regexp;
     int class;
     time_t seen;
     int order;
 };
 
-/* before b in the plan: a better class, the same class seen more recently, else the
-   order the routes came in (literal realm values first) */
+/* before b in the plan: a literal realm before a regexp, then the better class, then the
+   one seen last, then the order they registered */
 static int candidate_before(const struct realm_candidate *a, const struct realm_candidate *b) {
+    if (a->regexp != b->regexp)
+        return !a->regexp;
     return a->class > b->class || (a->class == b->class && (a->seen > b->seen || (a->seen == b->seen && a->order < b->order)));
 }
 
@@ -2079,11 +2083,11 @@ static struct reverse_coa_route *insert_candidate(struct realm_candidate *c, int
 
 /* the clients registered for the operator-name realm, rfc 8559 3.3 when only nases are
    registered and none is named. a nas the request names is a candidate, a proxy of the
-   realm always is. first the connections that have carried an identifier the request
-   carries, operator-nas-identifier before nas-identifier before an address, the one
-   that carried it most recently first; then the others as they registered, literal
-   realm values before regexps so a catch-all does not take requests meant for a client
-   registered by name. a block with ReverseCoAIdentifierRouting log is scored for the
+   realm always is. the clients with a literal realm go first and then the ones with a
+   regexp, or a catch-all could get the requests for somebody else's nas. in each group
+   the connections that have sent an identifier of the request go first,
+   operator-nas-identifier before nas-identifier before an address, the latest one
+   first; then the others as they registered. a block with ReverseCoAIdentifierRouting log is scored for the
    log line and placed as if it had carried nothing. the candidates not tried stay with
    the request for a 502 or no answer */
 static int try_send_to_realm_clients(struct server *server, struct request *origin, const char *realm,
@@ -2100,7 +2104,7 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
     char wouldname[96], chosen[96], text[320], peer[INET6_ADDRSTRLEN + 8], age[32];
     const uint8_t *key = NULL;
     uint8_t keykind = 0, keylen = 0;
-    int n = 0, nases = 0, connections = 0, scored = 0, order = 0, nseen = 0, pass, i, class = 0, mode, wouldclass = 0, wouldlogged = 0, wouldnas = 0;
+    int n = 0, nases = 0, connections = 0, scored = 0, order = 0, nseen = 0, named = 0, pass, i, class = 0, mode, wouldclass = 0, wouldlogged = 0, wouldnas = 0;
     int carried[4] = {0, 0, 0, 0}; /* connections by the class they matched */
     int result = RAD_Err_Request_Not_Routable;
 
@@ -2108,6 +2112,8 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
     wouldname[0] = chosen[0] = '\0';
     pthread_mutex_lock(&realm_reverse_coa_lock);
     for (pass = 0; pass < 2; pass++) {
+        if (pass)
+            named = n; /* with any of these the regexp ones are only a fallback */
         for (rnode = list_first(reverse_coa_realm_list); rnode; rnode = list_next(rnode)) {
             r = (struct reverse_coa_realm *)rnode->data;
             if ((r->value[0] == '/') != pass || regexec(&r->regex, realm, 0, NULL, 0))
@@ -2145,7 +2151,7 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
                         class = mode == RSP_REVERSE_COA_IDENTIFIERS_OFF ? 0 : match_identifiers(target, realm, realmlen, &keys, &seen);
                         pthread_mutex_unlock(&target->reverse_coa_lock);
                     }
-                    if (class) {
+                    if (class && !named) {
                         carried[class]++;
                         if (class > wouldclass || (class == wouldclass && seen > wouldseen)) {
                             would = route;
@@ -2159,6 +2165,7 @@ static int try_send_to_realm_clients(struct server *server, struct request *orig
                     /* a nas the request does not name answers 403 and is left out */
                     if (class || !reverse_coa_final_hop(target)) {
                         entry.route = route;
+                        entry.regexp = pass;
                         entry.class = mode == RSP_REVERSE_COA_IDENTIFIERS_LOG ? 0 : class;
                         entry.seen = mode == RSP_REVERSE_COA_IDENTIFIERS_LOG ? 0 : seen;
                         entry.order = order;

@@ -10,7 +10,8 @@ unreleased changes
 	- Session binding for reverse CoA routing
 	- Optional fallback of client CoA to the reverse CoA routes (reverseCoAFallback)
 	- Reverse CoA: try first the connection that has carried the request's
-	  Operator-NAS-Identifier, NAS-Identifier or address (ReverseCoAIdentifierRouting)
+	  Operator-NAS-Identifier, NAS-Identifier or address (ReverseCoAIdentifierRouting,
+	  ReverseCoAMaxIdentifiers)
 
 	Misc:
 	- Prevent TLS connections to self

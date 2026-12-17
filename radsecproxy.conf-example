@@ -188,6 +188,8 @@ client radius.example.com {
 #	reverseCoATimeout 45
 #	Route by the identifiers this connection has carried (on, off or log); see the manual
 #	ReverseCoAIdentifierRouting on
+#	and how many of them to keep, more for a site with thousands of NASes
+#	ReverseCoAMaxIdentifiers 4096
 #	with keepalive, so a connection that died unnoticed is not preferred until idleTimeout
 #	tcpKeepalive on
 #	Another proxy of this site: a reverse CoA for a NAS not held here is handed to it, once

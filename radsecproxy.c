@@ -3154,6 +3154,7 @@ int confclient_cb(struct gconffile **cf, void *arg, char *block, char *opt, char
 #endif
             "ReverseCoAOperatorRealm", CONF_MSTR, &conf->reverse_coa_realms,
             "ReverseCoAIdentifierRouting", CONF_STR, &identifierrouting,
+            "ReverseCoAMaxIdentifiers", CONF_LINT, &conf->reverse_coa_max_identifiers,
             "NASidentifier", CONF_STR, &conf->nas_identifier,
             "reverseCoATimeout", CONF_LINT, &conf->reverse_coa_timeout,
             "CoAPort", CONF_LINT, &coaport,
@@ -3241,6 +3242,9 @@ int confclient_cb(struct gconffile **cf, void *arg, char *block, char *opt, char
                   conf->reverse_coa_sibling ? "a sibling" : !conf->reverse_coa_realms ? "without ReverseCoAOperatorRealm" : "a NAS");
         free(identifierrouting);
     }
+
+    if (conf->reverse_coa_max_identifiers && (conf->reverse_coa_max_identifiers < 64 || conf->reverse_coa_max_identifiers > 16384))
+        debugx(1, DBG_ERR, "error in block %s, value of option ReverseCoAMaxIdentifiers is %ld, must be 64-16384", block, conf->reverse_coa_max_identifiers);
 
     if (conf->reverse_coa_timeout == 0)
         conf->reverse_coa_timeout = 30;
