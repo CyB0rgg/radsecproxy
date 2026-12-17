@@ -77,6 +77,36 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  openwrt:
+    name: OpenWrt 25.12 aarch64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build and package
+        run: tools/package-openwrt.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radsecproxy-reverse-coa-poc-openwrt-25.12-aarch64
+          path: |
+            dist/*.apk
+            dist/*.sha256
+          if-no-files-found: error
+
+  # the SDK cross-compiles and can't run the tests: the same source, tested on arm64 and musl
+  openwrt-tests:
+    name: Tests on arm64 with musl
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: |
+          docker run --rm -v "$PWD:/src:ro" alpine:3.23 sh -ec '
+            apk add -q build-base autoconf automake libtool pkgconf openssl-dev nettle-dev linux-headers
+            cp -r /src /build && cd /build
+            autoreconf -fi && ./configure && make -j"$(nproc)" && make check'
+
   image:
     name: Container image
     runs-on: ubuntu-latest
@@ -97,7 +127,7 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/reverse-coa-poc-')
-    needs: [ubuntu, rocky, image]
+    needs: [ubuntu, rocky, openwrt, openwrt-tests, image]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -108,7 +138,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.sha256 \
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.apk dist/*.sha256 \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
-            --notes "$(printf 'reverse-coa-poc build from %s.\n\nA .deb (Debian 12+, Ubuntu 22.04+), an .rpm (RHEL family 9), the same two builds as tarballs, each with a .sha256, and a container image:\n\n    docker pull ghcr.io/%s/radsecproxy:%s\n\nPackage page: https://github.com/%s/pkgs/container/radsecproxy\n\nSee README.md on the branch: https://github.com/%s/tree/reverse-coa-poc' "${GITHUB_SHA}" "${GITHUB_REPOSITORY_OWNER,,}" "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" "${GITHUB_REPOSITORY}")"
+            --notes "$(printf 'reverse-coa-poc build from %s.\n\nA .deb (Debian 12+, Ubuntu 22.04+), an .rpm (RHEL family 9), the same two builds as tarballs, an .apk for OpenWrt 25.12 on 64-bit ARM access points (aarch64_cortex-a53 for OpenWrt, aarch64_cortex-a53_neon-vfpv4 for OpenWiFi), each with a .sha256, and a container image:\n\n    docker pull ghcr.io/%s/radsecproxy:%s\n\nPackage page: https://github.com/%s/pkgs/container/radsecproxy\n\nSee README.md on the branch: https://github.com/%s/tree/reverse-coa-poc' "${GITHUB_SHA}" "${GITHUB_REPOSITORY_OWNER,,}" "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" "${GITHUB_REPOSITORY}")"

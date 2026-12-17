@@ -46,3 +46,4 @@ tests/*.log
 tests/*.trs
 check.out
 make.err
+!/packaging/openwrt/Makefile
