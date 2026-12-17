@@ -110,39 +110,48 @@ How a request finds its NAS, what the originator has to send, the two forms of
 
 ## What is on this branch
 
-- The code exactly as it stands in the upstream pull requests
+- The code of the upstream pull requests
   [#206](https://github.com/radsecproxy/radsecproxy/pull/206) (CoA proxying by
   Operator-Name) and [#186](https://github.com/radsecproxy/radsecproxy/pull/186)
-  (reverse CoA), taken from the PR branches by commit; the base of this branch is the
-  current head of #186, which includes the commit for many NASes on one client
-  certificate. When the pull requests move, this branch is rebased onto them.
+  (reverse CoA), including the routing rules of the WBA OpenRoaming framework, section 4.4.6,
+  approved on 16 December 2026. Which rule is tested where is in
+  [`examples/reverse-coa/README.md`](examples/reverse-coa/README.md#the-openroaming-framework-text).
+- The log line with the key exchange group of each TLS connection, from
+  [#211](https://github.com/radsecproxy/radsecproxy/pull/211), and newer commits from
+  upstream's master.
 - [`examples/reverse-coa/`](examples/reverse-coa/): configuration for the IDP-side and
-  ANP-side proxies, for a single proxy with the NAS connecting straight to it, a RouterOS
-  snippet, and a README that explains the roles.
+  ANP-side proxies, for a hub with many connections, for a proxy on the access point itself,
+  for a single proxy with the NAS connecting straight to it, a RouterOS snippet, and a README
+  that explains the roles.
 - [`docs/testing/`](docs/testing/): bench records against real NAS equipment, with the
-  logs from every hop: MikroTik RouterOS 7.23.8 through two proxies, and MikroTik plus
-  hostapd on one certificate through one proxy.
+  logs from every hop: MikroTik RouterOS 7.23.8 through two proxies, MikroTik plus hostapd on
+  one certificate through one proxy, a site with two proxies, and an OpenWiFi access point
+  (Edgecore EAP105) through a hub.
 - [`tools/coaprobe.py`](tools/coaprobe.py): sends a CoA-Request or Disconnect-Request to a
   proxy, for testing without a RADIUS server that can originate CoA.
 
 ## Packages
 
-Every push runs the test suite and builds, for x86_64:
+Every push runs the test suite and builds:
 
-- a `.deb` for Debian 12 or later and Ubuntu 22.04 or later, and an `.rpm` for RHEL,
+- for x86_64, a `.deb` for Debian 12 or later and Ubuntu 22.04 or later, and an `.rpm` for RHEL,
   Rocky, Alma and CentOS Stream 9. They install `/usr/sbin/radsecproxy`, a
   `radsecproxy.service` unit (not enabled), `/etc/radsecproxy.conf` as a placeholder
   you replace, the man pages, and the examples and testing records under
   `/usr/share/doc/radsecproxy/`. The version sorts below upstream's 1.12.0, so a
   distribution package replaces this one on upgrade.
-- the same two builds as tarballs, to unpack anywhere and run with `-c <config>`.
-- a container image, `ghcr.io/cyb0rgg/radsecproxy:reverse-coa-poc`, with the config,
+- for OpenWrt 25.12 on 64-bit ARM access points, `radsecproxy-coa` as an `.apk`. It replaces
+  the stock `radsecproxy` package, and the reverse CoA options can be set in
+  `/etc/config/radsecproxy`. Take the `aarch64_cortex-a53` file for OpenWrt and the
+  `aarch64_cortex-a53_neon-vfpv4` file for OpenWiFi; the binary in them is the same.
+- the two x86_64 builds as tarballs, to unpack anywhere and run with `-c <config>`.
+- an x86_64 container image, `ghcr.io/cyb0rgg/radsecproxy:reverse-coa-poc`, with the config,
   certificates and keys mounted under `/etc/radsecproxy/`.
 
 They are attached to each run under [Actions](../../actions), and to a
 [release](../../releases) for every `reverse-coa-poc-*` tag, each with a `.sha256`.
-`BUILD.txt` in every package names the commit it was built from. The binaries link the
-system OpenSSL dynamically.
+`BUILD.txt` in the x86_64 packages and the description of the `.apk` name the commit. The
+binaries link the system OpenSSL dynamically.
 
 ## What the bench showed
 
@@ -162,18 +171,18 @@ Things you will run into. The logs are in `docs/testing/`.
   October 2026; stock hostapd has no reverse CoA.
 - hostapd matches User-Name in a Disconnect-Request against the outer EAP identity and
   does not accept Framed-IP-Address in it (NAK 401).
-- Many NASes on one client certificate: before the fleet commit the value in
+- Many NASes on one client certificate: in the first builds the value in
   Operator-NAS-Identifier was the same for all of them and a request for one could
-  reach another; now the value is per site and the NAS the request names wins. Use
+  reach another; now each NAS has its own value and the NAS the request names wins. Use
   `NASidentifier /.*/` on a block that serves a fleet.
 
 ## Status
 
 Tested end to end on the bench: CoA-Request and Disconnect-Request from a home server,
-through two proxies over RadSec, to a MikroTik RouterOS HotSpot and to hostapd, and
-through a single proxy to a MikroTik and a hostapd sharing one certificate, with the
-session changed or ended as requested. See `docs/testing/`. This is a proof of concept
-for evaluation; the code under review upstream is the authority on behaviour.
+through two proxies over RadSec, to a MikroTik RouterOS HotSpot and to hostapd,
+through a single proxy to a MikroTik and a hostapd sharing one certificate, and through a hub
+to an OpenWiFi access point with its own proxy, with the session changed or ended as
+requested. See `docs/testing/`. This is a proof of concept for evaluation; the code under review upstream is the authority on behaviour.
 
 ## Feedback
 

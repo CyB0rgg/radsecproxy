@@ -1,7 +1,11 @@
 # Reverse CoA through a hub to an OpenWiFi access point (Edgecore EAP105)
 
-Bench record for this branch. Last run on 7 December 2026 with the builds below. Realm, names
-and addresses are the lab's own: Operator-Name `4IRONWIFI:US`, the access point's NAS-Identifier
+Bench record for this branch. Last run on 10 December 2026. On 17 December the order of the
+candidates changed: clients with a literal realm are now tried before the ones with a regexp.
+That has unit tests and has not been run on this bench. All clients here have a literal realm,
+so the runs below would pick the same connections.
+
+Realm, names and addresses are the lab's own: Operator-Name `4IRONWIFI:US`, the access point's NAS-Identifier
 `eap105-ukhq`, the hub at 10.74.0.84, the IDP at 10.74.0.62, the access point at 10.144.0.11.
 Secrets and keys are left out.
 
@@ -244,9 +248,9 @@ unspecified, loopback, link-local or multicast; an Operator-NAS-Identifier over 
 Status-Server packets are answered and not used for routing (RFC 5997 section 1).
 
 Every request that carries a value again updates the time it was last seen on that connection.
-Everything a connection carried is discarded when it closes. A connection keeps at most 4096
-values; past that the oldest address goes first, then the oldest NAS-Identifier, and an
-Operator-NAS-Identifier last.
+Everything a connection carried is discarded when it closes. By default a connection keeps at
+most 4096 values; past that the oldest address goes first, then the oldest NAS-Identifier, and an
+Operator-NAS-Identifier last. `ReverseCoAMaxIdentifiers` sets another limit, 64 to 16384.
 
 ### Choosing
 
@@ -254,12 +258,13 @@ For a CoA-Request or Disconnect-Request:
 
 1. An Operator-NAS-Identifier this proxy issued itself (`addOperatorNASIdentifier`) sends the
    request to that NAS.
-2. Otherwise the hub lists up to 8 candidates for the request's realm. Connections that carried
+2. Otherwise the hub lists up to 8 candidates for the request's realm: first the clients with a
+   literal realm, then the ones with a regexp. In each of the two groups the connections that carried
    an identifier in the request come first: Operator-NAS-Identifier, then NAS-Identifier, then
    address, and within one class the connection that carried it most recently. In the request,
    an address that would not be recorded is not used for matching, so an unroutable
-   NAS-IP-Address leaves the NAS-IPv6-Address beside it to decide. The realm's other proxies
-   follow in the order they registered, literal realm values before regexps. A NAS block that the
+   NAS-IP-Address leaves the NAS-IPv6-Address beside it to decide. The other proxies of the
+   group follow in the order they registered. A NAS block that the
    request does not name is left out.
 3. The candidates are tried one after the other. The hub moves to the next one after a 502, or
    after no answer within `reverseCoATimeout`; `ReverseCoARetryOnNak off` stops both. With
@@ -315,7 +320,7 @@ register_reverse_coa_client: client eap105-ukhq registered for realm 4IRONWIFI:U
   next candidate after Error-Cause C from client X`, or `handle_expired_reverse_coa: request id N
   tried on the next candidate after no answer`.
 
-## Run of 7 December 2026, final build
+## Run of 7 December 2026, build 55c2f05
 
 All times UTC. Hub, access point and IDP as above, and a phone on the access point's SSID. The
 CoA and Disconnect were sent from the IDP with Calling-Station-Id, NAS-Identifier, Operator-Name
@@ -369,7 +374,7 @@ and the Operator-NAS-Identifier from the IDP's accounting record.
    hub  forward_coa_response: CoA-ACK (id 0) from client eap105-ukhq answers request id 177 from server fr-coa
    ```
 
-## Run of 10 December 2026, final build, the access point behind the controller
+## Run of 10 December 2026, build 55c2f05, the access point behind the controller
 
 All times UTC. The hub ran this branch built from commit 55c2f05 (binary sha256 faef8c9e657b5318).
 The bench had changed since 7 December: the access point no longer connects to the hub itself. Its
@@ -468,7 +473,7 @@ Findings of this run:
 These ran on the build before the 7 December changes. That build had different log wording, used
 Status-Server packets for learning, and used an unroutable address in a CoA for matching. At the
 time the hub's `reverseCoATimeout` was 30 s and the access point ran a stock hostapd. Precedence,
-the most recent first, the 503, the timeout and the 502 were run again on the final build on
+the most recent first, the 503, the timeout and the 502 were run again on build 55c2f05 on
 10 December, above. The NAS directly at the hub and the Proxy-State case were not.
 
 - Precedence: the access point and the lab edge had both carried the NAS-Identifier, and only the
@@ -484,8 +489,8 @@ the most recent first, the 503, the timeout and the 502 were run again on the fi
   the originator got that NAK after 31 s.
 - Loopback NAS-IP-Address: hostapd sends `NAS-IP-Address 127.0.0.1`, which is not recorded. A
   request carrying only that went through the candidates: the lab edge answered 502, then the
-  access point's proxy matched the address of its hostapd client and delivered it. The final
-  build does not use that address for matching at all, so it would go the same way.
+  access point's proxy matched the address of its hostapd client and delivered it. Build
+  55c2f05 does not use that address for matching at all, so it would go the same way.
 - A NAS directly at the hub: an OpenWrt hostapd with RADIUS over TLS and reverse CoA on its own
   connections, one for authentication and one for accounting, configured at the hub as a NAS
   block. A Disconnect by its Operator-NAS-Identifier went straight to it. By NAS-Identifier it went
@@ -516,7 +521,8 @@ the most recent first, the 503, the timeout and the 502 were run again on the fi
    change between associations; on 3 December it did on every association, on 7 December it did
    not.
 7. Upgrading the OpenWrt package does not restart the proxy. After `apk add` the old process kept
-   running until `/etc/init.d/radsecproxy restart`.
+   running until `/etc/init.d/radsecproxy restart`. The package built from this branch now restarts
+   it after an upgrade.
 8. On CentOS Stream 9 the system crypto policy decides whether OpenSSL offers ML-KEM. With
    `DEFAULT` the IDP agreed on X25519 with the hub; with `DEFAULT:PQ` on both, every hop agreed on
    X25519MLKEM768. OpenWrt's OpenSSL 3.5 offers it by default.
@@ -526,6 +532,8 @@ the most recent first, the 503, the timeout and the 502 were run again on the fi
 
 ## Not yet covered
 
+- A client with a literal realm and one with a regexp for the same realm, on the bench. Unit tests
+  only.
 - The limit of 4096 identifiers per connection, on the bench. Unit tests only.
 - `ReverseCoAIdentifierRouting log` with real traffic, and the `DIFFERS` notice.
 - The realm-name exclusion (a NAS-Identifier equal to a namespace 1 realm).

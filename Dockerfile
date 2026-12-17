@@ -23,7 +23,7 @@ RUN autoreconf -fi && ./configure --prefix=/usr --sysconfdir=/etc/radsecproxy --
 FROM debian:bookworm-slim
 ARG COMMIT=unknown
 LABEL org.opencontainers.image.title="radsecproxy, reverse CoA proof of concept" \
-      org.opencontainers.image.description="radsecproxy with reverse CoA (upstream PRs #206 and #186 plus the fleet commit), built from the reverse-coa-poc branch for evaluation. Config, certificates and keys are mounted under /etc/radsecproxy/." \
+      org.opencontainers.image.description="radsecproxy with reverse CoA (upstream PRs #206, #186 and #211), built from the reverse-coa-poc branch for evaluation. Config, certificates and keys are mounted under /etc/radsecproxy/." \
       org.opencontainers.image.source="https://github.com/CyB0rgg/radsecproxy" \
       org.opencontainers.image.url="https://github.com/CyB0rgg/radsecproxy/tree/reverse-coa-poc" \
       org.opencontainers.image.documentation="https://github.com/CyB0rgg/radsecproxy/blob/reverse-coa-poc/README.md" \

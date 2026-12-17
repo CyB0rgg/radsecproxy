@@ -7,29 +7,39 @@ RFC 8559 routing) in radsecproxy before it is merged upstream.
 
 - The code of the upstream pull requests
   [#206](https://github.com/radsecproxy/radsecproxy/pull/206) (CoA proxying by Operator-Name) and
-  [#186](https://github.com/radsecproxy/radsecproxy/pull/186) (reverse CoA), plus the
-  Operator-Name-only series on top of #186's reverse CoA commit: routing by Operator-Name
-  alone, a value naming the NAS, sibling proxies, the error causes, the hub walking a realm,
-  and the hub ordering that walk by the identifiers it has seen on each connection.
-  The series as offered to the pull-request author is branch `reverse-coa-series`
-  on this fork. It stops before identifier routing and the Proxy-State fix. Those two are
-  on this branch only, with the files below.
+  [#186](https://github.com/radsecproxy/radsecproxy/pull/186) (reverse CoA). Since
+  17 December 2026 #186 has everything this branch has for reverse CoA: routing by
+  Operator-Name, a value naming the NAS, sibling proxies, the error causes, the hub trying
+  the proxies of a realm one after the other, identifier routing and the Proxy-State fix.
+- Two things that are not in #186: the log line with the key exchange group of each TLS
+  connection ([#211](https://github.com/radsecproxy/radsecproxy/pull/211)), and newer
+  commits from upstream's master. The files below are on this branch only.
 - `examples/reverse-coa/`: configuration for the two proxy roles and a RouterOS snippet.
 - `docs/testing/`: bench records against real NAS equipment.
 - `tools/coaprobe.py`: a small originator for CoA-Request and Disconnect-Request, to test
   without a RADIUS server that can send CoA.
-- `.github/workflows/build.yml`: builds x86_64 binaries and packages them.
+- `packaging/openwrt/` and `tools/package-openwrt.sh`: the OpenWrt package.
+- `.github/workflows/build.yml`: builds and packages the binaries.
 
-When the upstream pull requests move, this branch is rebased onto their new heads. Builds are labelled with the commit they were made from.
+When the upstream pull requests change, the same changes go into this branch. Builds are
+labelled with the commit they were made from.
 
 ## Getting a build
 
-Every push builds two packages, one on Ubuntu 22.04 (runs on Ubuntu 22.04 or later and
-Debian 12 or later) and one on Rocky Linux 9 (RHEL, Rocky, Alma, CentOS Stream 9). They are
-attached to the workflow run under Actions, and to a release for every tag named
-`reverse-coa-poc-*`.
+Every push builds for x86_64 on Ubuntu 22.04 (runs on Ubuntu 22.04 or later and Debian 12 or
+later) and on Rocky Linux 9 (RHEL, Rocky, Alma, CentOS Stream 9), and for 64-bit ARM access
+points on OpenWrt 25.12. They are attached to the workflow run under Actions, and to a release
+for every tag named `reverse-coa-poc-*`.
 
-Each package contains `bin/radsecproxy`, `bin/radsecproxy-hash`, the man pages, the
+The OpenWrt package, `radsecproxy-coa`, replaces the stock `radsecproxy` package and is set up
+in the same `/etc/config/radsecproxy`, with the reverse CoA options added. There are two files
+with the same binary: `aarch64_cortex-a53` is OpenWrt's name for the CPU and
+`aarch64_cortex-a53_neon-vfpv4` is the one OpenWiFi uses. `cat /etc/apk/arch` on the access
+point says which one it takes. The package is not signed:
+
+    apk add --allow-untrusted ./radsecproxy-coa-*.apk
+
+Each x86_64 package contains `bin/radsecproxy`, `bin/radsecproxy-hash`, the man pages, the
 examples, the testing records and a `BUILD.txt` with the commit and build host details.
 The binaries link OpenSSL dynamically; install `libssl3` (Debian/Ubuntu) or `openssl-libs`
 (RHEL family) if it is not already there.
@@ -134,12 +144,15 @@ connection, and sends a CoA-Request or Disconnect-Request to the best match firs
   multicast). Each value is kept with the time of the last packet that had it.
 - Precedence: a connection on which the request's Operator-NAS-Identifier was seen, then
   its NAS-Identifier, then its address; within one class the most recent first; then
-  the rest of the realm in registration order. The walk to the next candidate after a 502,
-  no answer, or a 403 with `ReverseCoARetryOn403` stays as before; a 503 ends it.
+  the rest of the realm in registration order. Clients with a literal
+  `ReverseCoAOperatorRealm` go through this first, and then the ones with a regexp. What was
+  seen on a connection never puts a regexp client before a literal one. The walk to the
+  next candidate after a 502, no answer, or a 403 with `ReverseCoARetryOn403` stays as before; a 503 ends it.
 - Status-Server packets are answered and not used for routing (RFC 5997 section 1).
 - Entries are discarded when the connection closes. A connection is learned again from
   its first forwarded request, so a CoA that arrives after a reconnection and before that
-  request goes to the realm's proxies in registration order. At most 4096 per connection.
+  request goes to the realm's proxies in registration order. At most
+  `ReverseCoAMaxIdentifiers` per connection, 64 to 16384, 4096 by default.
 - NAS blocks (`NASidentifier`, `addOperatorNASIdentifier`, udp) and siblings do not learn;
   a NAS block is matched by its configuration, and a NAS the request does not name is
   left out of the candidates.
@@ -164,14 +177,16 @@ authenticates over it. See `docs/testing/openwifi-eap105.md`.
 
 ## The OpenRoaming framework text
 
-The routing rules above are the ones proposed for section 4.4.6 of the WBA OpenRoaming
-framework (text of 8 December 2026). That text says "Operator-Name WBAID" where this file
+The routing rules above are the ones of section 4.4.6 of the WBA OpenRoaming framework, in
+the text approved on 16 December 2026. That text says "Operator-Name WBAID" where this file
 and the manual page say "realm". In radsecproxy the value of Operator-Name is matched as a
 realm, and for an OpenRoaming ANP that value is its WBAID.
 
 Where each rule is tested. The unit tests are in `tests/t_reverse_coa.c` and the words in
 quotes are in the test descriptions. The bench column gives the run and step in
-`docs/testing/openwifi-eap105.md`. The runs of 7 and 10 December are on the final build.
+`docs/testing/openwifi-eap105.md`. The runs of 7 and 10 December are from
+before 17 December, when clients with a literal realm were put first. That change has unit tests
+and no bench run yet.
 
 | Rule | Unit tests | Bench |
 |------|------------|-------|

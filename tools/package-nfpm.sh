@@ -30,7 +30,7 @@ find "$STAGE" -name '._*' -delete
 {
     echo "radsecproxy reverse-coa-poc build"
     echo "commit:    $(git rev-parse HEAD 2>/dev/null || cat .commit 2>/dev/null || echo unknown)"
-    echo "branch:    reverse-coa-poc (upstream PRs #206 and #186, the fleet fix from reverse-coa-fleet, plus examples, docs and tools)"
+    echo "branch:    reverse-coa-poc (upstream PRs #206, #186 and #211, plus examples, docs and tools)"
     echo "built:     $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "package:   ${fmt} ${PKG_VERSION}${PKG_RELEASE:+-$PKG_RELEASE} x86_64"
     echo "openssl:   $(openssl version 2>/dev/null || echo unknown)"
