@@ -1492,6 +1492,16 @@ int radsrv(struct request *rq) {
 
     switch (msg->authstate) {
     case RSP_RADMSG_INVALID:
+        if (rqauthp) {
+            /* a reverse coa response that fails validation is dropped and the connection stays
+               open (radiusdtls-bis section 3.12); the request in flight expires on its own */
+            debug_limit(DBG_WARN, "radsrv: invalid response-authenticator or message-authenticator in %s (id %d) from %s (%s), ignoring",
+                        radmsgtype2string(msg->code), msg->id, from->conf->name, addr2string(from->addr, tmp, sizeof(tmp)));
+            radmsg_free(msg);
+            freerq(rq);
+            return 1;
+        }
+        /* fallthrough */
     case RSP_RADMSG_MSGAUTH_INVALID:
         debug_limit(DBG_WARN, "radsrv: invalid %s in %s (id %d) from server %s",
                     RSP_RADMSG_MSGAUTH_INVALID ? "message-authenticator" : "request-authenticator",

@@ -1930,6 +1930,45 @@ int main(int argc, char *argv[]) {
         freeclient(sc[1]);
     }
 
+    /* a response that fails validation through radsrv(): dropped without closing the connection,
+       and the request stays in flight for the right one; a malformed one still closes it */
+    {
+        struct client *c = newclienttype(RAD_TLS, "bad", "nas-bad", literalrealm, "192.0.2.101");
+        uint8_t pkt[26], auth[16];
+        struct request *sent, *rq;
+        int id, len, i;
+
+        test_eq(0, dispatch(server, request(RAD_CoA_Request, 120, "1example.com", "nas-bad")), "sent to the nas");
+        sent = queued(c);
+        id = sent ? sent->newid : 0;
+        memcpy(auth, c->reverse_coa_rqs[id].sentauth, 16);
+        sentcount = 0;
+        for (i = 0; i < 3; i++) {
+            len = coaack(pkt, id, 1, auth);
+            if (i == 0)
+                pkt[4] ^= 0xff; /* the authenticator */
+            if (i == 1)
+                pkt[21] = 1; /* the length of the attribute */
+            rq = newrequest();
+            rq->from = c;
+            rq->buf = malloc(len);
+            memcpy(rq->buf, pkt, len);
+            rq->buflen = len;
+            if (i == 0) {
+                test_eq(1, radsrv(rq), "wrong response authenticator: the connection stays");
+                test_ok(!sentcount && c->reverse_coa_pending == 1, "nothing relayed, the request still in flight");
+            } else if (i == 1) {
+                test_eq(0, radsrv(rq), "malformed response: the connection is closed");
+            } else {
+                test_eq(1, radsrv(rq), "the right response after that");
+                test_ok(sentcount == 1 && !c->reverse_coa_pending, "is relayed");
+            }
+        }
+        if (sent)
+            freerq(sent);
+        freeclient(c);
+    }
+
     freeclient(proxy);
     freeclient(nas);
     freeserver(server);
