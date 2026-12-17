@@ -185,8 +185,8 @@ realm, and for an OpenRoaming ANP that value is its WBAID.
 Where each rule is tested. The unit tests are in `tests/t_reverse_coa.c` and the words in
 quotes are in the test descriptions. The bench column gives the run and step in
 `docs/testing/openwifi-eap105.md`. The runs of 7 and 10 December are from
-before 17 December, when clients with a literal realm were put first. That change has unit tests
-and no bench run yet.
+before 17 December, when clients with a literal realm were put first. The run of 17 December
+tests that.
 
 | Rule | Unit tests | Bench |
 |------|------------|-------|
@@ -205,8 +205,9 @@ Three things go further than the text. An address that is loopback, link-local, 
 or multicast is not kept ("loopback, unspecified, link-local and multicast v4 not kept").
 A 403 moves the request on only with `ReverseCoARetryOn403`. And a client with a literal
 `ReverseCoAOperatorRealm` is always tried before one with a regexp, so that a client on a
-catch-all block can't get the requests for the NAS of somebody else ("the literal one
-first, as it registered").
+catch-all block can't go before it and take the requests for the NAS of somebody else ("the
+literal one first, as it registered"). The catch-all is still tried when all the literal ones
+have answered 502 or not at all.
 
 What the text asks of the IDP (Operator-Name in every CoA, the Operator-NAS-Identifier
 sent back as received, the NAS identification from accounting when there is none) is the

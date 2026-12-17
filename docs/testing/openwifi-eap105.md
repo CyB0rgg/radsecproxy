@@ -1,9 +1,8 @@
 # Reverse CoA through a hub to an OpenWiFi access point (Edgecore EAP105)
 
-Bench record for this branch. Last run on 10 December 2026. On 17 December the order of the
-candidates changed: clients with a literal realm are now tried before the ones with a regexp.
-That has unit tests and has not been run on this bench. All clients here have a literal realm,
-so the runs below would pick the same connections.
+Bench record for this branch. Last run on 17 December 2026, with the release
+`reverse-coa-poc-20261217`. In that release the order of the candidates changed: clients with a
+literal realm are now tried before the ones with a regexp.
 
 Realm, names and addresses are the lab's own: Operator-Name `4IRONWIFI:US`, the access point's NAS-Identifier
 `eap105-ukhq`, the hub at 10.74.0.84, the IDP at 10.74.0.62, the access point at 10.144.0.11.
@@ -468,6 +467,42 @@ Findings of this run:
 - The connection from the controller's proxy logged `group x448`. Its TLS library is OpenSSL 3.0,
   which has no ML-KEM. The other connections at the hub logged `group X25519MLKEM768`.
 
+## Run of 17 December 2026, release reverse-coa-poc-20261217, a catch-all client
+
+All times UTC. The hub ran the Rocky Linux 9 binary of the release (commit a995ccd, sha256
+1ba4bba5663c7868). The path is the one of 10 December, through the controller, with a phone on the
+access point.
+
+For this run the hub had one more client, `litbench-catchall`, with `ReverseCoAOperatorRealm /.*/`.
+It was a small script on the hub. Once a second it sent an Access-Request with the Operator-Name,
+the NAS-Identifier and the Operator-NAS-Identifier of `owgw-01`, and it answered every CoA-Request
+with an ACK. The CoA-Requests came from the IDP and set the bandwidth of the phone.
+
+1. The build from before the change, 15:41:46. The catch-all client got the CoA-Request and its ACK
+   went back to the IDP. The access point logged nothing.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 43 -> 0) to client litbench-catchall (127.0.0.1:37618): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 28 octets 70334d464d635279.. 0 s ago, 2 of 3 connections match, 3 candidates
+   hub  forward_coa_response: CoA-ACK (id 0) from client litbench-catchall answers request id 43 from server fr-coa
+   ```
+2. The release, the same request, 15:42:44. It went to `owgw-01` and the phone got the bandwidth.
+
+   ```
+   hub  send_coa_to_client: forwarding CoA-Request (id 137 -> 0) to client owgw-01 (10.144.0.210:42684): realm 4IRONWIFI:US: route by Operator-NAS-Identifier 28 octets 70334d464d635279.. 7 s ago, 1 of 3 connections match, 3 candidates
+   AP   hostapd: phy6g-ap0: STA fe:44:9d:8a:46:36 RADIUS: CoA: bandwidth changed to 500000000/500000000 (up/down)
+   hub  forward_coa_response: CoA-ACK (id 0) from client owgw-01 answers request id 137 from server fr-coa
+   ```
+3. The release, the NAS-Identifier alone, 15:42:45. It went to `owgw-01` first. The proxy of the
+   controller answers 502 without its Operator-NAS-Identifier, `lab-edge` answered 502 too, and the
+   catch-all client was tried last and answered with an ACK. So a catch-all client can still get a
+   request that every client with a literal realm has refused. If that matters, give the realms of
+   the catch-all block their own names too.
+4. The release, `Operator-Name 4OTHER:GB`, 15:43:24. Only the catch-all client matches this realm,
+   and it got the request.
+5. The extra client removed, 15:44:05. The CoA-Request with the Operator-NAS-Identifier got an ACK
+   from `owgw-01`. The one with the NAS-Identifier alone and a Disconnect-Request for an unknown
+   NAS-Identifier got a 502 after both connections were tried.
+
 ## Earlier runs on this bench, 3 and 4 December
 
 These ran on the build before the 7 December changes. That build had different log wording, used
@@ -532,8 +567,6 @@ the most recent first, the 503, the timeout and the 502 were run again on build 
 
 ## Not yet covered
 
-- A client with a literal realm and one with a regexp for the same realm, on the bench. Unit tests
-  only.
 - The limit of 4096 identifiers per connection, on the bench. Unit tests only.
 - `ReverseCoAIdentifierRouting log` with real traffic, and the `DIFFERS` notice.
 - The realm-name exclusion (a NAS-Identifier equal to a namespace 1 realm).
